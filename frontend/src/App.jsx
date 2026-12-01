@@ -486,6 +486,11 @@ function AuthModal({
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+const [showLoginPassword, setShowLoginPassword] = useState(false);
+const [showRegisterPassword, setShowRegisterPassword] = useState(false);
+const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+
   const [fullName, setFullName] = useState('');
   const [location, setLocation] = useState('');
   const [role, setRole] = useState('Buyer & Seller');
@@ -699,7 +704,11 @@ function AuthModal({
     if (password.length < 6) {
       setError('Password must be at least 6 characters.');
       return;
-    }
+    } 
+    if (password !== confirmPassword) {
+      setError('Passwords do not match. Please try again.');
+      return;
+}
 
     setIsSubmitting(true);
     try {
@@ -1050,15 +1059,49 @@ function AuthModal({
 
                 <div className="auth-field">
                   <label htmlFor="reg-password">CREATE PASSWORD *</label>
-                  <input
-                    id="reg-password"
-                    type="password"
-                    minLength={6}
-                    required
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Minimum 6 characters"
-                  />
+
+                  <div className="password-input-wrapper">
+                    <input
+                      id="reg-password"
+                      type={showRegisterPassword ? 'text' : 'password'}
+                      minLength={6}
+                      required
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Minimum 6 characters"
+                    />
+
+                    <button
+                      type="button"
+                      className="password-toggle-btn"
+                      onClick={() => setShowRegisterPassword(!showRegisterPassword)}
+                    >
+                      {showRegisterPassword ? 'Hide' : 'Show'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="auth-field">
+                  <label htmlFor="confirm-password">CONFIRM PASSWORD *</label>
+
+                  <div className="password-input-wrapper">
+                    <input
+                      id="confirm-password"
+                      type={showConfirmPassword ? 'text' : 'password'}
+                      required
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter your password"
+                    />
+
+                    <button
+                      type="button"
+                      className="password-toggle-btn"
+                      onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                    >
+                      {showConfirmPassword ? 'Hide' : 'Show'}
+                    </button>
+                  </div>
                 </div>
 
                 <button
