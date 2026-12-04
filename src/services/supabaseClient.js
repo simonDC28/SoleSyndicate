@@ -13,6 +13,7 @@ export const supabase = isSupabaseConfigured
   : null;
 
 const BUCKET_NAME = 'sneaker-images';
+console.info('[SoleSyndicate] supabaseClient v3 loaded (listing delete fix)');
 
 export async function signUpWithSupabase({ email, password, name, location, role }) {
   if (!supabase) return null;
@@ -46,6 +47,81 @@ export async function signInWithSupabase(email, password) {
   }
 
   return data;
+}
+
+// Makes sure this member has a real Supabase login (needed for messaging).
+// Google sign-in on its own never creates one. Signs in with the password; if the
+// email has no account yet (e.g. a Google-only member), creates it with that password.
+export async function ensureSupabaseSession({
+  email,
+  password,
+  name,
+  location,
+  role
+}) {
+  if (!supabase) return null;
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail || !password) {
+    throw new Error('Enter your password.');
+  }
+
+  const signedIn = await supabase.auth.signInWithPassword({
+    email: cleanEmail,
+    password
+  });
+  if (!signedIn.error) return signedIn.data.user;
+
+  if (!/invalid login credentials/i.test(signedIn.error.message || '')) {
+    throw new Error(signedIn.error.message);
+  }
+
+  // Wrong password, or no account yet: try to create one with this password.
+  const created = await supabase.auth.signUp({
+    email: cleanEmail,
+    password,
+    options: { data: { name, location, role } }
+  });
+  if (created.error) throw new Error(created.error.message);
+  if (created.data?.session) return created.data.user;
+
+  throw new Error(
+    'Could not turn on messaging. If this email already has a password, re-enter it correctly. If we just sent you a confirmation email, confirm it and try again.'
+  );
+}
+
+// Turns a Google sign-in into a real Supabase login, so Google members can message and
+// manage listings without making a password. The ID token comes from Google's own button.
+export async function signInToSupabaseWithGoogleIdToken(
+  idToken,
+  rawNonce,
+  expectedEmail
+) {
+  if (!supabase) return null;
+  if (!idToken) throw new Error('Google did not return a sign-in token. Try again.');
+
+  const { data, error } = await supabase.auth.signInWithIdToken({
+    provider: 'google',
+    token: idToken,
+    nonce: rawNonce
+  });
+  if (error) {
+    if (/provider.*(not enabled|disabled)|unsupported provider/i.test(error.message || '')) {
+      throw new Error(
+        'Google sign-in is not turned on in Supabase yet (Authentication > Providers > Google). Use a password instead for now.'
+      );
+    }
+    throw new Error(error.message);
+  }
+
+  const gotEmail = String(data.user?.email || '').toLowerCase();
+  const wantEmail = String(expectedEmail || '').trim().toLowerCase();
+  if (wantEmail && gotEmail && gotEmail !== wantEmail) {
+    await supabase.auth.signOut();
+    throw new Error(
+      `That Google account is ${gotEmail}, but you are signed in here as ${wantEmail}. Choose the same Google account.`
+    );
+  }
+  return data.user;
 }
 
 export async function signOutOfSupabase() {
@@ -86,6 +162,13 @@ function mapRowToProduct(row) {
     specs: Array.isArray(row.specs) ? row.specs : [],
     optionLabel: row.option_label || 'SELECT SIZE',
     options: Array.isArray(row.options) ? row.options : ['US 9', 'US 10'],
+    // Stock for each size, e.g. { "US 8": 2 }. Older listings only have the total below.
+    optionStocks:
+      row.option_stocks &&
+      typeof row.option_stocks === 'object' &&
+      !Array.isArray(row.option_stocks)
+        ? row.option_stocks
+        : null,
     price: Number(row.price),
     originalPrice: row.original_price ? Number(row.original_price) : undefined,
     discountTag: row.discount_tag || undefined,
@@ -164,6 +247,15 @@ export async function fetchListingsFromSupabase() {
   return (data || []).map(mapRowToProduct);
 }
 
+// Thrown when an action needs a Supabase login and there is none yet (Google members).
+function noSessionError(action) {
+  const err = new Error(
+    `${action} needs your secure Supabase login. Confirm your Google account to continue.`
+  );
+  err.code = 'NO_SESSION';
+  return err;
+}
+
 export async function createListingInSupabase(product) {
   if (!supabase) return product;
 
@@ -173,6 +265,7 @@ export async function createListingInSupabase(product) {
   }
 
   const authUser = await getSupabaseSessionUser();
+  if (!authUser) throw noSessionError('Publishing');
 
   const rowPayload = {
     brand: product.brand,
@@ -189,6 +282,7 @@ export async function createListingInSupabase(product) {
     rating: product.rating || 0,
     reviews: product.reviews || 0,
     stock: Math.max(0, Math.floor(Number(product.stock ?? 1))),
+    option_stocks: product.optionStocks || null,
     category: product.category,
     image: product.image,
     images: (product.images || [product.image]).slice(0, 5),
@@ -203,7 +297,7 @@ export async function createListingInSupabase(product) {
   // Columns added by later migrations. If the live database does not have one yet
   // ("Could not find the 'x' column ... in the schema cache"), save without it
   // instead of failing the whole listing.
-  const OPTIONAL_COLUMNS = ['images', 'owner_id', 'stock'];
+  const OPTIONAL_COLUMNS = ['images', 'owner_id', 'stock', 'option_stocks'];
   const payload = { ...rowPayload };
   let data;
   let error;
@@ -277,14 +371,15 @@ function ownsListing(existing, authUser, cleanEmail) {
 }
 
 const BLOCKED_BY_DATABASE =
-  'Supabase blocked this change. Open Supabase > SQL Editor, paste supabase/migrations/202611260001_listings_owner_fix.sql, click Run, then try again.';
+  '[v3] Supabase still refused the change. Run supabase/migrations/202611260001_listings_owner_fix.sql in Supabase > SQL Editor (it resets the listing rules), then sign out, sign in and try again.';
 
 export async function updateListingInSupabase(product) {
   if (!supabase) return product;
 
   const cleanOwnerEmail = (product.ownerEmail || '').trim().toLowerCase();
   const authUser = await getSupabaseSessionUser();
-  if (!authUser && !cleanOwnerEmail) {
+  if (!authUser) throw noSessionError('Saving changes');
+  if (!cleanOwnerEmail) {
     throw new Error('Sign in as the seller to edit this listing.');
   }
 
@@ -313,6 +408,7 @@ export async function updateListingInSupabase(product) {
     image: product.image,
     images: (product.images || [product.image]).slice(0, 5),
     stock: Math.max(0, Math.floor(Number(product.stock ?? 1))),
+    option_stocks: product.optionStocks || null,
     seller_name: product.seller.name,
     seller_location: product.seller.location,
     seller_avatar: product.seller.avatar || '',
@@ -336,7 +432,7 @@ export async function updateListingInSupabase(product) {
 
     // A column the live database does not have yet -> save without it.
     const message = error.message || '';
-    const missing = ['images', 'owner_id', 'stock'].find(
+    const missing = ['images', 'owner_id', 'stock', 'option_stocks'].find(
       (column) =>
         column in changes &&
         /column|schema cache/i.test(message) &&
@@ -365,14 +461,43 @@ export async function updateListingInSupabase(product) {
   };
 }
 
+// Public photo URLs -> paths inside the storage bucket, so deleted listings do not leave files behind.
+function storagePathsFromUrls(urls) {
+  const marker = `/${BUCKET_NAME}/`;
+  return [
+    ...new Set(
+      (urls || [])
+        .filter((url) => typeof url === 'string' && url.includes(marker))
+        .map((url) => decodeURIComponent(url.split(marker)[1].split('?')[0]))
+        .filter(Boolean)
+    )
+  ];
+}
+
+async function readListingPhotoUrls(listingId) {
+  try {
+    const { data } = await supabase
+      .from('listings')
+      .select('image, images')
+      .eq('id', listingId)
+      .maybeSingle();
+    if (!data) return [];
+    return [data.image, ...(Array.isArray(data.images) ? data.images : [])];
+  } catch {
+    return [];
+  }
+}
+
 export async function deleteListingFromSupabase(listingId, ownerEmail) {
   if (!supabase) return true;
 
   const authUser = await getSupabaseSessionUser();
   const cleanEmail = (ownerEmail || '').trim().toLowerCase();
 
-  if (!authUser && !cleanEmail) {
-    throw new Error('You must sign in as the seller to delete this listing.');
+  if (!authUser) {
+    throw new Error(
+      'Your Supabase sign-in has expired. Sign out, sign in again, then retry.'
+    );
   }
 
   const existing = await readListingOwner(listingId);
@@ -381,38 +506,62 @@ export async function deleteListingFromSupabase(listingId, ownerEmail) {
     throw new Error('Only the seller who listed this sneaker can delete it.');
   }
 
-  const { data: removed, error } = await supabase
+  // Remember the photos before the row disappears.
+  const photoPaths = storagePathsFromUrls(await readListingPhotoUrls(listingId));
+
+  // 1) Normal delete (row level security decides).
+  let { data: removed, error } = await supabase
     .from('listings')
     .delete()
     .eq('id', listingId)
     .select('id');
 
+  // 2) If security refused it, let the database function check ownership and delete.
+  if (!error && (!removed || removed.length === 0)) {
+    const rpc = await supabase.rpc('delete_my_listing', {
+      p_listing_id: String(listingId)
+    });
+    if (rpc.error) {
+      if (/could not find the function|schema cache|does not exist/i.test(rpc.error.message || '')) {
+        throw new Error(
+          'Delete function missing in Supabase. Run fix_listings_delete.sql in the SQL Editor, then try again.'
+        );
+      }
+      throw new Error(`Delete failed: ${rpc.error.message}`);
+    }
+    removed = rpc.data ? [{ id: listingId }] : [];
+    if (!rpc.data) {
+      throw new Error(
+        `Delete refused: this listing belongs to ${existing.owner_email || 'another account'}, ` +
+          `but you are signed in as ${authUser.email}. Sign in with the seller account.`
+      );
+    }
+  }
+
   if (error) {
     throw new Error(`Delete failed: ${error.message}`);
   }
-  if (removed && removed.length > 0) return true;
+  if (!removed || removed.length === 0) {
+    throw new Error(BLOCKED_BY_DATABASE);
+  }
 
-  // Row level security refused a plain delete. Ask the database to delete it for the
-  // signed-in owner (it re-checks ownership itself, so nobody else's listing can go).
-  if (!authUser) {
-    throw new Error(
-      'Your Supabase sign-in has expired. Sign out, sign in again, then delete the listing.'
-    );
+  // Confirm the row is really gone from the database.
+  const { data: stillThere } = await supabase
+    .from('listings')
+    .select('id')
+    .eq('id', listingId)
+    .maybeSingle();
+  if (stillThere) {
+    throw new Error(BLOCKED_BY_DATABASE);
   }
-  const { data: rpcDeleted, error: rpcError } = await supabase.rpc(
-    'delete_own_listing',
-    { p_listing_id: String(listingId) }
-  );
-  if (rpcError) {
-    if (/could not find the function|schema cache|does not exist/i.test(rpcError.message || '')) {
-      throw new Error(BLOCKED_BY_DATABASE);
+
+  // Clean up the photos. A failure here must not undo a successful delete.
+  if (photoPaths.length > 0) {
+    try {
+      await supabase.storage.from(BUCKET_NAME).remove(photoPaths);
+    } catch (storageError) {
+      console.warn('Could not remove listing photos:', storageError);
     }
-    throw new Error(`Delete failed: ${rpcError.message}`);
-  }
-  if (!rpcDeleted) {
-    throw new Error(
-      'Supabase did not delete this listing because it is not linked to your account. Run supabase/migrations/202611260001_listings_owner_fix.sql, then try again.'
-    );
   }
 
   return true;
@@ -426,18 +575,19 @@ export async function purchaseListingStockInSupabase(items) {
   for (const item of items) {
     const { error } = await supabase.rpc('purchase_listing_stock', {
       p_listing_id: String(item.id),
-      p_qty: Math.max(1, Math.floor(Number(item.qty) || 1))
+      p_qty: Math.max(1, Math.floor(Number(item.qty) || 1)),
+      p_option: item.option || null
     });
     if (error) {
       const message = error.message || '';
       if (/could not find the function|schema cache|does not exist/i.test(message)) {
         throw new Error(
-          'Stock is not set up in Supabase yet. Run supabase/migrations/202611270001_listing_stock.sql in the SQL Editor, then try again.'
+          'Stock is not set up in Supabase yet. Run supabase/migrations/202612050001_size_stock.sql in the SQL Editor, then try again.'
         );
       }
       throw new Error(
         /not enough stock/i.test(message)
-          ? 'Sorry, someone just bought the last pair. Please refresh and try again.'
+          ? 'Sorry, someone just bought the last pair in that size. Please refresh and try again.'
           : `Could not place the order: ${message}`
       );
     }
@@ -499,6 +649,13 @@ export async function sendMessageInSupabase(payload) {
   }
 
   const authUser = await getSupabaseSessionUser();
+  if (!authUser) {
+    const noSession = new Error(
+      'Messaging needs a secure login. Confirm your password below to turn it on.'
+    );
+    noSession.code = 'NO_SESSION';
+    throw noSession;
+  }
   const sellerEmail = payload.seller_email.trim().toLowerCase();
   const buyerEmail = payload.buyer_email.trim().toLowerCase();
   const isBuyerSender = senderEmail === buyerEmail;
@@ -531,6 +688,14 @@ export async function sendMessageInSupabase(payload) {
     .single();
 
   if (error) {
+    if (
+      error.code === '42501' ||
+      /row-level security/i.test(error.message || '')
+    ) {
+      throw new Error(
+        'Message blocked by the database permissions. Please sign out and sign in again, then retry.'
+      );
+    }
     throw new Error(`Failed to send message: ${error.message}`);
   }
 

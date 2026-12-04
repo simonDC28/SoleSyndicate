@@ -22,7 +22,10 @@ import {
   COLLECTIONS,
   CUSTOMER_REVIEWS,
   CATEGORIES,
-  AVAILABLE_SHOE_SIZES,
+  COLLECTION_NAMES,
+  isInCollection,
+  GENDERS,
+  matchesGender,
   QUICK_CHAT_PROMPTS,
   DEFAULT_SHOE_PREVIEW,
   MAX_LISTING_PHOTOS,
@@ -49,6 +52,9 @@ import {
   subscribeToUserMessages,
   uploadSneakerImageToSupabase,
   signInWithSupabase,
+  ensureSupabaseSession,
+  signInToSupabaseWithGoogleIdToken,
+  getSupabaseSessionUser,
   signOutOfSupabase,
   signUpWithSupabase
 } from './services/supabaseClient';
@@ -441,6 +447,61 @@ function getPhotoAuthenticity(product) {
   };
 }
 
+// Photo strip in the listing view: which photo is in the middle of the strip,
+// and how to slide a given photo into view.
+function qvPhotoElements(strip) {
+  return Array.from(strip?.children || []).filter((c) =>
+    c.classList.contains('qv-photo')
+  );
+}
+function qvActiveIndex(strip) {
+  const photos = qvPhotoElements(strip);
+  if (photos.length === 0) return 0;
+  const middle = strip.scrollLeft + strip.clientWidth / 2;
+  for (let i = 0; i < photos.length; i += 1) {
+    if (middle < photos[i].offsetLeft + photos[i].offsetWidth) return i;
+  }
+  return photos.length - 1;
+}
+function qvScrollToPhoto(strip, index) {
+  const photo = qvPhotoElements(strip)[index];
+  if (photo) strip.scrollTo({ left: photo.offsetLeft, behavior: 'smooth' });
+}
+
+// Sizes the seller types are free text (up to 20 letters), each with its own stock.
+const MAX_SIZE_LABEL_LENGTH = 20;
+// Adds one typed size + stock to the list (or updates the stock if the size is already there).
+function addSizeEntry(entries, labelText, stockText) {
+  const label = String(labelText || '').trim().replace(/\s+/g, ' ');
+  if (!label) return { entries, error: '' };
+  if (label.length > MAX_SIZE_LABEL_LENGTH) {
+    return {
+      entries,
+      error: `Keep the size to ${MAX_SIZE_LABEL_LENGTH} letters or fewer.`
+    };
+  }
+  const stock = Math.floor(Number(stockText));
+  if (
+    String(stockText).trim() === '' ||
+    !Number.isFinite(stock) ||
+    stock < 1 ||
+    stock > MAX_LISTING_STOCK
+  ) {
+    return {
+      entries,
+      error: `Stock for "${label}" must be a whole number from 1 to ${MAX_LISTING_STOCK}.`
+    };
+  }
+  const at = entries.findIndex(
+    (entry) => entry.label.toLowerCase() === label.toLowerCase()
+  );
+  const next =
+    at >= 0
+      ? entries.map((entry, i) => (i === at ? { ...entry, stock } : entry))
+      : [...entries, { label, stock }];
+  return { entries: next, error: '' };
+}
+
 function isListingOwner(product, user) {
   if (!product?.isUserListing || !user?.email || !product?.ownerEmail) {
     return false;
@@ -489,6 +550,89 @@ function groupMessageRowsIntoThreads(rows) {
 // =========================================================
 // GMAIL / GOOGLE API LOGIN & REGISTRATION MODAL
 // =========================================================
+// Reads the name / email / photo out of Google's signed ID token.
+function decodeGoogleCredential(idToken) {
+  try {
+    const base64 = idToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const json = decodeURIComponent(
+      atob(base64)
+        .split('')
+        .map((ch) => '%' + ch.charCodeAt(0).toString(16).padStart(2, '0'))
+        .join('')
+    );
+    return JSON.parse(json);
+  } catch {
+    return null;
+  }
+}
+
+// Random value for Google's ID token, so a token can not be replayed (Supabase checks it).
+async function makeGoogleNonce() {
+  const raw =
+    (window.crypto?.randomUUID ? window.crypto.randomUUID() : String(Math.random()))
+      .replace(/-/g, '') + Date.now().toString(36);
+  const digest = await window.crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(raw)
+  );
+  const hashed = Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
+  return { raw, hashed };
+}
+
+// Google's official "Continue with Google" button. One click, no password:
+// it hands back a signed ID token for the Google account that is signed in.
+function GoogleSignInButton({
+  onCredential,
+  onError,
+  width = 260,
+  text = 'continue_with'
+}) {
+  const holderRef = useRef(null);
+  const handlersRef = useRef({ onCredential, onError });
+  handlersRef.current = { onCredential, onError };
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        await loadGoogleIdentityScript();
+        const gid = window.google?.accounts?.id;
+        if (cancelled || !gid || !holderRef.current) return;
+        const nonce = await makeGoogleNonce();
+        if (cancelled) return;
+        gid.initialize({
+          client_id: GOOGLE_CLIENT_ID,
+          nonce: nonce.hashed,
+          ux_mode: 'popup',
+          auto_select: false,
+          callback: (response) =>
+            handlersRef.current.onCredential?.(response.credential, nonce.raw)
+        });
+        holderRef.current.innerHTML = '';
+        gid.renderButton(holderRef.current, {
+          type: 'standard',
+          theme: 'outline',
+          size: 'large',
+          text,
+          shape: 'pill',
+          width
+        });
+      } catch (err) {
+        handlersRef.current.onError?.(
+          err?.message || 'Could not load the Google button.'
+        );
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  return <div ref={holderRef} className="chat-auth-google-button" />;
+}
+
 function GoogleGIcon() {
   return (
     <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
@@ -516,10 +660,12 @@ function AuthModal({
   initialMode = 'login',
   registeredUsers,
   onClose,
-  onCompleteAuth
+  onCompleteAuth,
+  onSupabaseIssue
 }) {
   const [mode, setMode] = useState(initialMode);
   const [isLoadingGoogle, setIsLoadingGoogle] = useState(false);
+  const [googleButtonFailed, setGoogleButtonFailed] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -533,9 +679,61 @@ function AuthModal({
   const [onboardName, setOnboardName] = useState('');
   const [onboardLocation, setOnboardLocation] = useState('');
   const [onboardBio, setOnboardBio] = useState('');
-  const [onboardPassword, setOnboardPassword] = useState('');
-  const [onboardPassword2, setOnboardPassword2] = useState('');
 
+  // Everything that happens once we know which Google account is signing in.
+  const finishGoogleLogin = async (googleUser) => {
+    const cleanEmail = googleUser.email.trim().toLowerCase();
+    const localMatch = registeredUsers.find(
+      (u) =>
+        u.email.toLowerCase() === cleanEmail ||
+        (u.googleSub && u.googleSub === googleUser.googleSub)
+    );
+    const cloudMatch = isSupabaseConfigured
+      ? await fetchUserAccountFromSupabase(cleanEmail)
+      : null;
+
+    const existing = cloudMatch
+      ? {
+          id: `user_${cleanEmail}`,
+          googleSub: cloudMatch.google_sub || googleUser.googleSub,
+          authProvider: 'google',
+          emailVerified: true,
+          name: cloudMatch.name || googleUser.name,
+          email: cleanEmail,
+          location: cloudMatch.location || '',
+          role: cloudMatch.role || 'Buyer & Seller',
+          avatar: googleUser.avatar || cloudMatch.avatar || '',
+          bio: cloudMatch.bio || '',
+          savedState: {
+            favorites: cloudMatch.favorites || [],
+            cart: cloudMatch.cart || [],
+            orders: cloudMatch.orders || []
+          }
+        }
+      : localMatch;
+
+    if (existing) {
+      await onCompleteAuth(
+        {
+          ...existing,
+          avatar: googleUser.avatar || existing.avatar,
+          googleSub: googleUser.googleSub,
+          authProvider: 'google',
+          emailVerified: true,
+          accessToken: googleUser.accessToken
+        },
+        false
+      );
+    } else {
+      setPendingGoogleProfile(googleUser);
+      setOnboardName(googleUser.name || '');
+      setOnboardLocation('');
+      setOnboardBio('Verified Gmail member • SoleSyndicate community');
+      setMode('google-onboard');
+    }
+  };
+
+  // Popup sign-in (backup): works, but has no Supabase login behind it.
   const handleGoogleOAuthClick = async () => {
     setError('');
     setIsLoadingGoogle(true);
@@ -543,58 +741,40 @@ function AuthModal({
       const googleUser = await authenticateWithGoogleApi(
         mode === 'register' ? 'consent select_account' : 'select_account'
       );
+      await finishGoogleLogin(googleUser);
+    } catch (err) {
+      setError(err.message || 'Google authentication failed.');
+    } finally {
+      setIsLoadingGoogle(false);
+    }
+  };
 
-      const cleanEmail = googleUser.email.trim().toLowerCase();
-      const localMatch = registeredUsers.find(
-        (u) =>
-          u.email.toLowerCase() === cleanEmail ||
-          (u.googleSub && u.googleSub === googleUser.googleSub)
-      );
-      const cloudMatch = isSupabaseConfigured
-        ? await fetchUserAccountFromSupabase(cleanEmail)
-        : null;
-
-      const existing = cloudMatch
-        ? {
-            id: `user_${cleanEmail}`,
-            googleSub: cloudMatch.google_sub || googleUser.googleSub,
-            authProvider: 'google',
-            emailVerified: true,
-            name: cloudMatch.name || googleUser.name,
-            email: cleanEmail,
-            location: cloudMatch.location || '',
-            role: cloudMatch.role || 'Buyer & Seller',
-            avatar: googleUser.avatar || cloudMatch.avatar || '',
-            bio: cloudMatch.bio || '',
-            savedState: {
-              favorites: cloudMatch.favorites || [],
-              cart: cloudMatch.cart || [],
-              orders: cloudMatch.orders || []
-            }
-          }
-        : localMatch;
-
-      if (existing) {
-        await onCompleteAuth(
-          {
-            ...existing,
-            avatar: googleUser.avatar || existing.avatar,
-            googleSub: googleUser.googleSub,
-            authProvider: 'google',
-            emailVerified: true,
-            accessToken: googleUser.accessToken
-          },
-          false
-        );
-      } else {
-        setPendingGoogleProfile(googleUser);
-        setOnboardName(googleUser.name || '');
-        setOnboardLocation('');
-        setOnboardBio('Verified Gmail member • SoleSyndicate community');
-        setOnboardPassword('');
-        setOnboardPassword2('');
-        setMode('google-onboard');
+  // Main sign-in: Google's own button. It also creates the Supabase login in the same
+  // step, so messaging and listings just work afterwards, with no extra password or click.
+  const handleGoogleCredential = async (idToken, rawNonce) => {
+    setError('');
+    setIsLoadingGoogle(true);
+    try {
+      const claims = decodeGoogleCredential(idToken);
+      if (!claims?.email) {
+        throw new Error('Google did not share your email. Try again.');
       }
+      try {
+        await signInToSupabaseWithGoogleIdToken(idToken, rawNonce, claims.email);
+        onSupabaseIssue?.('');
+      } catch (supabaseErr) {
+        // Still let them in; chat shows exactly what Supabase said so it can be fixed.
+        console.warn('Supabase Google sign-in skipped:', supabaseErr.message);
+        onSupabaseIssue?.(supabaseErr.message);
+      }
+      await finishGoogleLogin({
+        googleSub: claims.sub,
+        email: claims.email,
+        emailVerified: Boolean(claims.email_verified),
+        name: claims.name || claims.email.split('@')[0],
+        avatar: claims.picture || '',
+        accessToken: ''
+      });
     } catch (err) {
       setError(err.message || 'Google authentication failed.');
     } finally {
@@ -609,65 +789,11 @@ function AuthModal({
       setError('Please enter your display name and city/location.');
       return;
     }
-    if (onboardPassword.length < 8) {
-      setError('Your SoleSyndicate password must be at least 8 characters.');
-      return;
-    }
-    if (onboardPassword !== onboardPassword2) {
-      setError('The two passwords do not match.');
-      return;
-    }
 
-    setError('');
     setIsSubmitting(true);
-
-    // Create the SoleSyndicate password now so messaging and listing work right away.
-    let supabaseUserId = null;
-    if (isSupabaseConfigured) {
-      const googleEmail = pendingGoogleProfile.email.trim().toLowerCase();
-      try {
-        const created = await signUpWithSupabase({
-          email: googleEmail,
-          password: onboardPassword,
-          name: onboardName.trim(),
-          location: onboardLocation.trim(),
-          role: 'Buyer & Seller'
-        });
-        supabaseUserId = created?.user?.id || null;
-        if (!created?.session) {
-          // No session yet: sign in with the password we just created.
-          try {
-            const signedIn = await signInWithSupabase(googleEmail, onboardPassword);
-            supabaseUserId = signedIn?.user?.id || supabaseUserId;
-          } catch {
-            // Email confirmation may still be required; the profile is saved anyway.
-          }
-        }
-      } catch (err) {
-        if (/already registered|already been registered|exists/i.test(err.message || '')) {
-          try {
-            const signedIn = await signInWithSupabase(googleEmail, onboardPassword);
-            supabaseUserId = signedIn?.user?.id || null;
-          } catch {
-            setError(
-              'This email already has a SoleSyndicate password. Enter that password, or log in instead.'
-            );
-            setIsSubmitting(false);
-            return;
-          }
-        } else {
-          setError(err.message || 'Could not create your password. Please try again.');
-          setIsSubmitting(false);
-          return;
-        }
-      }
-    }
-
     await onCompleteAuth(
       {
-        id: supabaseUserId || `user_${Date.now()}`,
-        // Local-only (no Supabase) accounts keep the password so email login works.
-        ...(isSupabaseConfigured ? {} : { password: onboardPassword }),
+        id: `user_${Date.now()}`,
         googleSub: pendingGoogleProfile.googleSub,
         authProvider: 'google',
         emailVerified: pendingGoogleProfile.emailVerified,
@@ -1003,36 +1129,6 @@ function AuthModal({
                 />
               </div>
 
-              <div className="auth-field">
-                <label htmlFor="onboard-password">
-                  CREATE YOUR SOLESYNDICATE PASSWORD *
-                </label>
-                <input
-                  id="onboard-password"
-                  type="password"
-                  required
-                  minLength={8}
-                  autoComplete="new-password"
-                  value={onboardPassword}
-                  onChange={(e) => setOnboardPassword(e.target.value)}
-                  placeholder="At least 8 characters"
-                />
-              </div>
-
-              <div className="auth-field">
-                <label htmlFor="onboard-password-2">CONFIRM PASSWORD *</label>
-                <input
-                  id="onboard-password-2"
-                  type="password"
-                  required
-                  minLength={8}
-                  autoComplete="new-password"
-                  value={onboardPassword2}
-                  onChange={(e) => setOnboardPassword2(e.target.value)}
-                  placeholder="Type it again"
-                />
-              </div>
-
               <button
                 type="submit"
                 className="auth-submit-btn"
@@ -1057,21 +1153,38 @@ function AuthModal({
                 : 'Register a new account with a clean slate—all progress saves automatically.'}
             </p>
 
-            <button
-              type="button"
-              className="google-oauth-btn"
-              disabled={isLoadingGoogle}
-              onClick={handleGoogleOAuthClick}
-            >
-              <GoogleGIcon />
-              <span>
-                {isLoadingGoogle
-                  ? 'Connecting to Google API...'
-                  : mode === 'login'
-                  ? 'Continue with Google (Gmail API)'
-                  : 'Register with Google (Gmail API)'}
-              </span>
-            </button>
+            {googleButtonFailed ? (
+              <button
+                type="button"
+                className="google-oauth-btn"
+                disabled={isLoadingGoogle}
+                onClick={handleGoogleOAuthClick}
+              >
+                <GoogleGIcon />
+                <span>
+                  {isLoadingGoogle
+                    ? 'Connecting to Google API...'
+                    : mode === 'login'
+                    ? 'Continue with Google'
+                    : 'Register with Google'}
+                </span>
+              </button>
+            ) : (
+              <div className="google-oauth-official">
+                <GoogleSignInButton
+                  key={mode}
+                  width={300}
+                  text={mode === 'login' ? 'continue_with' : 'signup_with'}
+                  onCredential={handleGoogleCredential}
+                  onError={() => setGoogleButtonFailed(true)}
+                />
+                {isLoadingGoogle && (
+                  <div className="google-oauth-status">
+                    Connecting to Google…
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="auth-divider">
               <span>
@@ -1346,8 +1459,6 @@ function AccountHubModal({
   orders,
   favoritesCount,
   sellerReviewsMap,
-  writtenReviews,
-  onDeleteReview,
   onRateOrder,
   onClose,
   onUpdateProfile,
@@ -1506,7 +1617,7 @@ function AccountHubModal({
             }`}
             onClick={() => setActiveTab('reviews')}
           >
-            My Reviews ({reviewsAboutMe.length + writtenReviews.length})
+            My Reviews ({reviewsAboutMe.length})
           </button>
         </div>
 
@@ -1676,46 +1787,6 @@ function AccountHubModal({
                   ))}
                 </>
               )}
-
-              <h4 className="hub-reviews-heading">
-                Reviews you wrote ({writtenReviews.length})
-              </h4>
-              {writtenReviews.length === 0 ? (
-                <div className="profile-empty-box">
-                  <p>
-                    You haven&apos;t reviewed any seller yet. Open a seller
-                    profile and tap Reviews to leave one.
-                  </p>
-                </div>
-              ) : (
-                writtenReviews.map((r) => (
-                  <article key={r.id} className="sp-review">
-                    <div className="sp-review-top">
-                      <span className="sp-review-avatar">
-                        {(r.sellerName || 'SS').slice(0, 2).toUpperCase()}
-                      </span>
-                      <div>
-                        <strong>To {r.sellerName}</strong>
-                        <span className="sp-stars">
-                          {'★'.repeat(Math.round(r.rating))}
-                          <span className="sp-stars-off">
-                            {'★'.repeat(5 - Math.round(r.rating))}
-                          </span>
-                        </span>
-                      </div>
-                      <span className="sp-review-date">{r.createdAt}</span>
-                    </div>
-                    {r.comment && <p>{r.comment}</p>}
-                    <button
-                      type="button"
-                      className="account-signout-btn"
-                      onClick={() => onDeleteReview(r.id)}
-                    >
-                      Delete review
-                    </button>
-                  </article>
-                ))
-              )}
             </div>
           )}
 
@@ -1851,7 +1922,10 @@ export default function App() {
   }, [soldCounts]);
   const headerSearchInputRef = useRef(null);
   const [category, setCategory] = useState('All');
+  const [genderFilter, setGenderFilter] = useState('All');
   const [wishlistOnly, setWishlistOnly] = useState(false);
+  // Where the page was scrolled before the heart opened the Saved Wishlist.
+  const scrollBeforeWishlistRef = useRef(null);
   const [sortBy, setSortBy] = useState('featured');
   const [showCart, setShowCart] = useState(false);
   const [activeNav, setActiveNav] = useState('Home');
@@ -1962,6 +2036,20 @@ export default function App() {
   const [waitingSellerProduct, setWaitingSellerProduct] = useState(null);
   const [chatInput, setChatInput] = useState('');
   const [isSendingMessage, setIsSendingMessage] = useState(false);
+  // Shown inside the chat drawer when a message could not be sent.
+  const [chatSendError, setChatSendError] = useState('');
+  // Members who signed in with Google have no Supabase login yet; messaging asks once.
+  const [needsChatAuth, setNeedsChatAuth] = useState(false);
+  const [chatAuthPassword, setChatAuthPassword] = useState('');
+  const [chatAuthBusy, setChatAuthBusy] = useState(false);
+  const [chatUsePassword, setChatUsePassword] = useState(false);
+  // Why the Supabase login behind Google sign-in did not work (shown in the chat).
+  const [googleSupabaseIssue, setGoogleSupabaseIssue] = useState('');
+  // Publishing needs the Supabase login too: shows a one-click Google confirmation in the form.
+  const [needsSellAuth, setNeedsSellAuth] = useState(false);
+  const [sellAuthBusy, setSellAuthBusy] = useState(false);
+  const [sellAuthError, setSellAuthError] = useState('');
+  const [chatAuthError, setChatAuthError] = useState('');
   const chatMessagesEndRef = useRef(null);
 
   // Sell / List a Product Modal & Form State
@@ -1980,14 +2068,21 @@ export default function App() {
   const [shoePrice, setShoePrice] = useState('');
   // Optional sale discount in % (1-90). Buyers see the discounted total.
   const [shoeDiscountPct, setShoeDiscountPct] = useState('');
-  const [shoeStock, setShoeStock] = useState('1');
-  const [shoeSizes, setShoeSizes] = useState(['US 9', 'US 10']);
+  const [shoeSizes, setShoeSizes] = useState([]);
+  const [sizeDraft, setSizeDraft] = useState('');
+  const [sizeStockDraft, setSizeStockDraft] = useState('1');
+  const [sizeError, setSizeError] = useState('');
   const [shoeDescription, setShoeDescription] = useState('');
   // Up to MAX_LISTING_PHOTOS photos: [{ id, file, preview, scan }]
   const [shoePhotos, setShoePhotos] = useState([]);
   const [qvImageIndex, setQvImageIndex] = useState(0);
-  const qvSwipeStartRef = useRef(null);
-  const [qvDragX, setQvDragX] = useState(0);
+  // Photo scans in progress on the sell form (so removing a photo or closing the form can stop them).
+  const sellFormEpochRef = useRef(0);
+  const scanAbortersRef = useRef(new Map());
+  const pendingScanIdsRef = useRef(new Set());
+  const qvScrollRef = useRef(null);
+  const qvMouseDragRef = useRef(null);
+  const qvIgnoreScrollUntilRef = useRef(0);
   const [qvDragging, setQvDragging] = useState(false);
   const [sellFormError, setSellFormError] = useState('');
   const [isScanningPhoto, setIsScanningPhoto] = useState(false);
@@ -2038,6 +2133,23 @@ export default function App() {
     return { ...base, verifiedAiBadge: !flagged };
   }, [shoePhotos]);
 
+  // Publishing is only allowed once every photo has been scanned and passed as a real photo.
+  const photoPublishBlock = useMemo(() => {
+    if (shoePhotos.length === 0) {
+      return 'Add at least one real photo of the shoe.';
+    }
+    if (shoePhotos.some((ph) => !ph.scan)) {
+      return 'A photo could not be scanned. Remove it and upload it again.';
+    }
+    const bad = shoePhotos.find((ph) => !ph.scan.verifiedAiBadge);
+    if (bad) {
+      return bad.scan.scanFailed
+        ? 'A photo could not be verified. Remove it and upload a real photo.'
+        : 'AI-generated photos are not allowed. Remove the flagged photo and upload a real photo of the shoe.';
+    }
+    return '';
+  }, [shoePhotos]);
+
   const [heroSlides, setHeroSlides] = useState(() =>
     shuffleSlides(HERO_SHOE_SLIDES)
   );
@@ -2070,16 +2182,41 @@ export default function App() {
   const activeSlide = heroSlides[slideIndex] || heroSlides[0];
   const slideNumberLabel = String(slideIndex + 1).padStart(2, '0');
 
+  // Keep the marketplace in step with the database: a listing deleted in Supabase
+  // (or by its seller on another device) disappears here without a refresh.
+  const knownListingIdsRef = useRef(new Set());
+  const listingsSignatureRef = useRef('');
+
   useEffect(() => {
-    if (!isSupabaseConfigured) return;
+    if (!isSupabaseConfigured) return undefined;
 
     let cancelled = false;
 
     const loadAllListings = () => {
       fetchListingsFromSupabase()
         .then((rows) => {
-          if (!cancelled) {
+          if (cancelled) return;
+
+          const liveIds = new Set(rows.map((row) => row.id));
+          const goneIds = [...knownListingIdsRef.current].filter(
+            (id) => !liveIds.has(id)
+          );
+          knownListingIdsRef.current = liveIds;
+
+          // Only re-render when something really changed.
+          const signature = JSON.stringify(rows);
+          if (signature !== listingsSignatureRef.current) {
+            listingsSignatureRef.current = signature;
             setUserListings(rows);
+          }
+
+          // Clean up everything that still pointed at a deleted listing.
+          if (goneIds.length > 0) {
+            setFavorites((prev) => prev.filter((id) => !goneIds.includes(id)));
+            setCart((prev) => prev.filter((item) => !goneIds.includes(item.id)));
+            setQuickViewProduct((prev) =>
+              prev && goneIds.includes(prev.id) ? null : prev
+            );
           }
         })
         .catch((err) => {
@@ -2090,9 +2227,21 @@ export default function App() {
     loadAllListings();
     const unsubscribe = subscribeToListings(loadAllListings);
 
+    // Backup in case live updates are off: check again every 8 seconds and
+    // whenever the tab comes back into view.
+    const timer = setInterval(loadAllListings, 8000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') loadAllListings();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', loadAllListings);
+
     return () => {
       cancelled = true;
       unsubscribe();
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', loadAllListings);
     };
   }, []);
 
@@ -2180,6 +2329,14 @@ export default function App() {
   }, []);
 
   const resetSellForm = () => {
+    console.info('[SoleSyndicate] sell form reset (build 173)');
+    // Stop every scan that is still running and ignore anything that comes back late.
+    sellFormEpochRef.current += 1;
+    scanAbortersRef.current.forEach((controller) => controller.abort());
+    scanAbortersRef.current.clear();
+    pendingScanIdsRef.current.clear();
+    setIsScanningPhoto(false);
+
     setShoeName('');
     setShoeBrand('');
     setShoeGender('');
@@ -2187,12 +2344,25 @@ export default function App() {
     setShoeCondition('Brand New Deadstock • Original Box');
     setShoePrice('');
     setShoeDiscountPct('');
-    setShoeStock('1');
-    setShoeSizes(['US 9', 'US 10']);
+    setShoeSizes([]);
+    setSizeDraft('');
+    setSizeStockDraft('1');
+    setSizeError('');
     setShoeDescription('');
     setShoePhotos([]);
     setSellFormError('');
   };
+
+  // Safety net: however the sell modal gets closed (publish, cancel, sign-out, login
+  // redirect...), the form and any running photo scan are cleared.
+  const sellModalWasOpenRef = useRef(false);
+  useEffect(() => {
+    if (sellModalWasOpenRef.current && !showSellModal) {
+      resetSellForm();
+    }
+    sellModalWasOpenRef.current = showSellModal;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showSellModal]);
 
   const openSellPortal = () => {
     if (!currentUser) {
@@ -2208,12 +2378,13 @@ export default function App() {
     setShowSellModal(true);
   };
 
+  // Closing the form (✕, Cancel, Esc or clicking outside) clears everything typed in it.
   const closeSellModal = () => {
+    setNeedsSellAuth(false);
+    setSellAuthError('');
     setShowSellModal(false);
-    if (editingListing) {
-      setEditingListing(null);
-      resetSellForm();
-    }
+    setEditingListing(null);
+    resetSellForm();
   };
 
   // Seller edits one of their own listings: open the sell form filled in.
@@ -2246,12 +2417,27 @@ export default function App() {
     setShoeBrand(product.brand || '');
     setShoeGender(gender);
     setShoeName(product.name || '');
-    setShoeCategory(product.category || 'Limited Edition');
+    setShoeCategory(
+      COLLECTION_NAMES.includes(product.category)
+        ? product.category
+        : 'Limited Edition'
+    );
     setShoeCondition(product.subtitle || '');
     setShoePrice(String(product.originalPrice || product.price || ''));
     setShoeDiscountPct(discountMatch ? discountMatch[1] : '');
-    setShoeStock(String(Number.isFinite(Number(product.stock)) ? product.stock : 1));
-    setShoeSizes(Array.isArray(product.options) ? product.options : []);
+    {
+      // Older listings only had one total stock: give every size that stock to start with.
+      const total = Number.isFinite(Number(product.stock)) ? Number(product.stock) : 1;
+      setShoeSizes(
+        (Array.isArray(product.options) ? product.options : []).map((label) => ({
+          label,
+          stock: Math.max(
+            0,
+            Math.floor(Number(product.optionStocks?.[label] ?? total))
+          )
+        }))
+      );
+    }
     setShoeDescription(product.description || '');
     setShoePhotos(
       savedPhotos.map((url, i) => ({
@@ -2588,6 +2774,7 @@ export default function App() {
     return () => observer.disconnect();
   }, [
     category,
+    genderFilter,
     wishlistOnly,
     sortBy,
     query,
@@ -2672,7 +2859,7 @@ export default function App() {
   const openQuickView = (product) => {
     setQuickViewProduct(product);
     setQvImageIndex(0);
-    setSelectedOption(product.options?.[0] || '');
+    setSelectedOption(firstAvailableOption(product));
     setModalQty(1);
   };
 
@@ -2699,6 +2886,7 @@ export default function App() {
     const myName = currentUser.name || myEmail.split('@')[0];
 
     setIsSendingMessage(true);
+    setChatSendError('');
     setChatInput('');
 
     try {
@@ -2743,10 +2931,65 @@ export default function App() {
         };
       });
     } catch (err) {
-      setListingToast(err.message || 'Unable to send message.');
-      setTimeout(() => setListingToast(''), 4000);
+      // Show the problem inside the chat and give the text back so it can be retried.
+      if (err.code === 'NO_SESSION') {
+        setNeedsChatAuth(true);
+        setChatAuthError('');
+      } else {
+        setChatSendError(
+          err.message || 'Unable to send message. Please try again.'
+        );
+      }
+      setChatInput((current) => (current ? current : trimmed));
     } finally {
       setIsSendingMessage(false);
+    }
+  };
+
+  // One-time step: give this member a Supabase login, then send the waiting message.
+  const handleEnableMessaging = async (e) => {
+    e.preventDefault();
+    if (!currentUser || !chatAuthPassword || chatAuthBusy) return;
+    setChatAuthBusy(true);
+    setChatAuthError('');
+    try {
+      await ensureSupabaseSession({
+        email: currentUser.email,
+        password: chatAuthPassword,
+        name: currentUser.name,
+        location: currentUser.location,
+        role: currentUser.role
+      });
+      setChatAuthPassword('');
+      setNeedsChatAuth(false);
+      setChatSendError('');
+      await sendChatMessage(chatInput);
+    } catch (err) {
+      setChatAuthError(err.message || 'Could not turn on messaging.');
+    } finally {
+      setChatAuthBusy(false);
+    }
+  };
+
+  // Google members: one click on Google's button turns messaging on, no password.
+  const handleEnableMessagingWithGoogle = async (idToken, rawNonce) => {
+    if (!currentUser || chatAuthBusy) return;
+    setChatAuthBusy(true);
+    setChatAuthError('');
+    try {
+      await signInToSupabaseWithGoogleIdToken(
+        idToken,
+        rawNonce,
+        currentUser.email
+      );
+      setNeedsChatAuth(false);
+      setChatUsePassword(false);
+      setChatSendError('');
+      await sendChatMessage(chatInput);
+    } catch (err) {
+      setChatAuthError(err.message || 'Could not turn on messaging.');
+    } finally {
+      setChatAuthBusy(false);
     }
   };
 
@@ -2931,18 +3174,81 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [quickViewProduct, showSellModal, isChatDrawerOpen]);
 
+  // Arrows, dots and the keyboard change qvImageIndex; slide the strip to match.
+  useEffect(() => {
+    const strip = qvScrollRef.current;
+    if (!strip || !quickViewProduct) return;
+    if (qvActiveIndex(strip) !== qvImageIndex) {
+      qvIgnoreScrollUntilRef.current = Date.now() + 700;
+      qvScrollToPhoto(strip, qvImageIndex);
+    }
+  }, [qvImageIndex, quickViewProduct]);
+
+  // One login, not two: a member who is already signed in with Google but has no Supabase
+  // login yet (signed in before this existed) gets it linked automatically. Google confirms
+  // them in the background; if the browser will not do that silently, the one-click Google
+  // box in the form / chat is still there as a backup.
+  const silentLinkTriedRef = useRef('');
+  useEffect(() => {
+    if (!isSupabaseConfigured) return undefined;
+    if (!currentUser?.email || currentUser.authProvider !== 'google') return undefined;
+    const email = currentUser.email.trim().toLowerCase();
+    if (silentLinkTriedRef.current === email) return undefined;
+    silentLinkTriedRef.current = email;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        if (await getSupabaseSessionUser()) return; // already one login
+        await loadGoogleIdentityScript();
+        const gid = window.google?.accounts?.id;
+        if (cancelled || !gid) return;
+        const nonce = await makeGoogleNonce();
+        gid.initialize({
+          client_id: GOOGLE_CLIENT_ID,
+          nonce: nonce.hashed,
+          auto_select: true,
+          cancel_on_tap_outside: false,
+          use_fedcm_for_prompt: true,
+          callback: async (response) => {
+            try {
+              await signInToSupabaseWithGoogleIdToken(
+                response.credential,
+                nonce.raw,
+                email
+              );
+              setGoogleSupabaseIssue('');
+              setNeedsChatAuth(false);
+              setNeedsSellAuth(false);
+            } catch (err) {
+              setGoogleSupabaseIssue(err.message || '');
+            }
+          }
+        });
+        gid.prompt();
+      } catch {
+        // Nothing to do: the backup box handles it.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.email, currentUser?.authProvider]);
+
   const categoryCounts = useMemo(() => {
-    const counts = { All: allProducts.length };
+    const byGender = allProducts.filter((p) => matchesGender(p, genderFilter));
+    const counts = { All: byGender.length };
     CATEGORIES.slice(1).forEach((cat) => {
-      counts[cat] = allProducts.filter((p) => p.category === cat).length;
+      counts[cat] = byGender.filter((p) => isInCollection(p, cat)).length;
     });
     return counts;
-  }, [allProducts]);
+  }, [allProducts, genderFilter]);
 
   const shown = useMemo(() => {
     const filtered = allProducts.filter((p) => {
-      const matchesCategory = category === 'All' || p.category === category;
+      const matchesCategory = category === 'All' || isInCollection(p, category);
       const matchesWishlist = !wishlistOnly || hasFav(favorites, p.id);
+      const matchesGenderFilter = matchesGender(p, genderFilter);
       const q = query.trim().toLowerCase();
       const matchesQuery =
         !q ||
@@ -2951,7 +3257,12 @@ export default function App() {
         p.subtitle.toLowerCase().includes(q) ||
         (p.seller?.name && p.seller.name.toLowerCase().includes(q)) ||
         (p.seller?.location && p.seller.location.toLowerCase().includes(q));
-      return matchesCategory && matchesWishlist && matchesQuery;
+      return (
+        matchesCategory &&
+        matchesGenderFilter &&
+        matchesWishlist &&
+        matchesQuery
+      );
     });
 
     const sorted = [...filtered];
@@ -2968,6 +3279,7 @@ export default function App() {
   }, [
     allProducts,
     category,
+    genderFilter,
     wishlistOnly,
     favorites,
     query,
@@ -2982,14 +3294,27 @@ export default function App() {
     );
   };
 
-  const toggleShoeSize = (size) => {
-    setShoeSizes((prev) =>
-      prev.includes(size) ? prev.filter((s) => s !== size) : [...prev, size]
-    );
+  // Chat-style size box: type a size and its stock, press Enter (or send) and it is saved.
+  const addTypedSize = () => {
+    if (!sizeDraft.trim()) return;
+    const result = addSizeEntry(shoeSizes, sizeDraft, sizeStockDraft);
+    if (result.error) {
+      setSizeError(result.error);
+      return;
+    }
+    setShoeSizes(result.entries);
+    setSizeDraft('');
+    setSizeStockDraft('1');
+    setSizeError('');
+  };
+
+  const removeShoeSize = (label) => {
+    setShoeSizes((prev) => prev.filter((entry) => entry.label !== label));
   };
 
   const resetFilters = () => {
     setCategory('All');
+    setGenderFilter('All');
     setWishlistOnly(false);
     setSortBy('featured');
     setQuery('');
@@ -3035,32 +3360,74 @@ export default function App() {
       .filter((f) => f.type.startsWith('image/'))
       .slice(0, slotsLeft);
 
-    setIsScanningPhoto(true);
+    const epoch = sellFormEpochRef.current;
+    const updateScanningFlag = () =>
+      setIsScanningPhoto(pendingScanIdsRef.current.size > 0);
+
+    const added = [];
+    for (const file of accepted) {
+      let preview;
+      try {
+        preview = await compressImageFile(file, 800, 0.84);
+      } catch {
+        setSellFormError('One of the photos could not be read. Try another photo.');
+        continue;
+      }
+      // The form was closed or reset while the photo was loading: stop here.
+      if (epoch !== sellFormEpochRef.current) return;
+
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      pendingScanIdsRef.current.add(id);
+      scanAbortersRef.current.set(id, new AbortController());
+      updateScanningFlag();
+      setShoePhotos((prev) =>
+        prev.length >= MAX_LISTING_PHOTOS
+          ? prev
+          : [...prev, { id, file, preview, scan: null }]
+      );
+      added.push({ id, preview });
+    }
+
+    // Scan every new photo at the same time (each scan has its own time limit).
     try {
-      for (const file of accepted) {
-        const preview = await compressImageFile(file, 800, 0.84);
-        const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        setShoePhotos((prev) =>
-          prev.length >= MAX_LISTING_PHOTOS
-            ? prev
-            : [...prev, { id, file, preview, scan: null }]
-        );
+      await Promise.all(
+      added.map(async ({ id, preview }) => {
+        const controller = scanAbortersRef.current.get(id);
         let scan = null;
         try {
-          scan = await verifyListingPhotoAuthenticity(preview);
+          scan = await verifyListingPhotoAuthenticity(preview, {
+            signal: controller?.signal
+          });
         } catch {
           scan = null;
         }
+        // The photo was removed, or the form was closed: drop the result.
+        if (
+          epoch !== sellFormEpochRef.current ||
+          !pendingScanIdsRef.current.has(id)
+        ) {
+          return;
+        }
+        pendingScanIdsRef.current.delete(id);
+        scanAbortersRef.current.delete(id);
+        updateScanningFlag();
         setShoePhotos((prev) =>
           prev.map((ph) => (ph.id === id ? { ...ph, scan } : ph))
         );
-      }
+      })
+    );
     } finally {
-      setIsScanningPhoto(false);
+      // Only touch the flag if this form is still the same one (not closed/reset).
+      if (epoch === sellFormEpochRef.current) updateScanningFlag();
     }
   };
 
   const removeShoePhoto = (id) => {
+    // Removing a photo cancels its scan.
+    scanAbortersRef.current.get(id)?.abort();
+    scanAbortersRef.current.delete(id);
+    pendingScanIdsRef.current.delete(id);
+    setIsScanningPhoto(pendingScanIdsRef.current.size > 0);
     setShoePhotos((prev) => prev.filter((ph) => ph.id !== id));
     setSellFormError('');
   };
@@ -3157,18 +3524,31 @@ export default function App() {
       setSellFormError('Sale discount must be between 1% and 90% (or leave it blank).');
       return;
     }
-    if (shoeSizes.length === 0) {
-      setSellFormError('Please select at least one available size.');
+    // Anything still typed in the size box counts too.
+    const sized = addSizeEntry(shoeSizes, sizeDraft, sizeStockDraft);
+    if (sized.error) {
+      setSellFormError(sized.error);
       return;
     }
-    const stockCount = Math.floor(Number(shoeStock));
-    if (
-      shoeStock === '' ||
-      !Number.isFinite(stockCount) ||
-      stockCount < 0 ||
-      stockCount > MAX_LISTING_STOCK
-    ) {
-      setSellFormError(`Stock must be a whole number from 0 to ${MAX_LISTING_STOCK}.`);
+    const finalSizes = sized.entries;
+    if (finalSizes.length === 0) {
+      setSellFormError('Please add at least one size with its stock.');
+      return;
+    }
+    const stockCount = finalSizes.reduce((sum, entry) => sum + entry.stock, 0);
+
+    // Saving to Supabase needs a Supabase login: ask for it before uploading anything.
+    if (isSupabaseConfigured && !(await getSupabaseSessionUser())) {
+      setNeedsSellAuth(true);
+      return;
+    }
+
+    if (isScanningPhoto) {
+      setSellFormError('Please wait for the photo scan to finish.');
+      return;
+    }
+    if (photoPublishBlock) {
+      setSellFormError(photoPublishBlock);
       return;
     }
 
@@ -3234,7 +3614,10 @@ export default function App() {
           `Listed by: ${sellerName}`
         ],
         optionLabel: 'SELECT SIZE',
-        options: shoeSizes,
+        options: finalSizes.map((entry) => entry.label),
+        optionStocks: Object.fromEntries(
+          finalSizes.map((entry) => [entry.label, entry.stock])
+        ),
         price: salePrice,
         originalPrice: salePct ? numericPrice : undefined,
         discountTag: salePct ? `-${salePct}% OFF` : undefined,
@@ -3287,14 +3670,9 @@ export default function App() {
 
       setUserListings((prev) => [savedProduct, ...prev]);
 
-      setShoeName('');
-      setShoeBrand('');
-      setShoeGender('');
-      setShoePrice('');
-      setShoeDiscountPct('');
-      setShoeStock('1');
-      setShoeDescription('');
-      setShoePhotos([]);
+      // Clear the whole form (sizes, stock, photos, scan state, category...).
+      setEditingListing(null);
+      resetSellForm();
       setShowSellModal(false);
 
       resetFilters();
@@ -3306,9 +3684,30 @@ export default function App() {
       );
       setTimeout(() => setListingToast(''), 5500);
     } catch (err) {
-      setSellFormError(err.message || 'Failed to publish listing to Supabase.');
+      if (err.code === 'NO_SESSION') {
+        setNeedsSellAuth(true);
+      } else {
+        setSellFormError(err.message || 'Failed to publish listing to Supabase.');
+      }
     } finally {
       setIsPublishing(false);
+    }
+  };
+
+  // Google members: one click on Google's button, then the listing publishes by itself.
+  const handleSellGoogleAuth = async (idToken, rawNonce) => {
+    if (!currentUser || sellAuthBusy) return;
+    setSellAuthBusy(true);
+    setSellAuthError('');
+    try {
+      await signInToSupabaseWithGoogleIdToken(idToken, rawNonce, currentUser.email);
+      setNeedsSellAuth(false);
+      setGoogleSupabaseIssue('');
+      await handlePublishListing({ preventDefault() {} });
+    } catch (err) {
+      setSellAuthError(err.message || 'Could not confirm your Google account.');
+    } finally {
+      setSellAuthBusy(false);
     }
   };
 
@@ -3341,29 +3740,63 @@ export default function App() {
   };
 
   // ---------- Stock: every pair has a limit; sellers set it, sales use it up ----------
-  const stockOf = (p) => {
+  const stockOf = (p, option) => {
     const live = allProducts.find((x) => x.id === p.id) || p;
     if (live.isUserListing) {
+      const perSize = live.optionStocks;
+      if (
+        option &&
+        perSize &&
+        Object.prototype.hasOwnProperty.call(perSize, option)
+      ) {
+        const left = Number(perSize[option]);
+        return Number.isFinite(left) ? Math.max(0, Math.floor(left)) : 0;
+      }
       const n = Number(live.stock);
       return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 1;
     }
     return Math.max(0, DEFAULT_CATALOG_STOCK - (soldCounts[live.id] || 0));
   };
-  const inBagCount = (p) =>
-    cart.reduce((sum, x) => (x.id === p.id ? sum + x.qty : sum), 0);
-  const roomToAdd = (p) => Math.max(0, stockOf(p) - inBagCount(p));
+  const inBagCount = (p, option) =>
+    cart.reduce(
+      (sum, x) =>
+        x.id === p.id && (!option || x.selectedOption === option)
+          ? sum + x.qty
+          : sum,
+      0
+    );
+  const roomToAdd = (p, option) =>
+    Math.max(0, stockOf(p, option) - inBagCount(p, option));
+  // First size that still has stock (so "Add to Bag" never picks a sold-out size).
+  const firstAvailableOption = (p) =>
+    (p.options || []).find((opt) => stockOf(p, opt) > 0) ||
+    p.options?.[0] ||
+    '';
 
-  const add = (p, qty = 1, option = p.options?.[0] || '') => {
-    const stock = stockOf(p);
-    const room = roomToAdd(p);
+  const OWN_LISTING_MSG = "You can't buy your own listing.";
+  const isOwnListing = (p) => isListingOwner(p, currentUser);
+
+  const add = (p, qty = 1, optionArg) => {
+    if (isOwnListing(p)) {
+      setListingToast(OWN_LISTING_MSG);
+      setTimeout(() => setListingToast(''), 3500);
+      return;
+    }
+    const option = optionArg ?? firstAvailableOption(p);
+    const stock = stockOf(p, option);
+    const room = roomToAdd(p, option);
     if (stock <= 0) {
-      setListingToast(`"${p.name}" is sold out.`);
+      setListingToast(
+        `${option ? `Size ${option} of ` : ''}"${p.name}" is sold out.`
+      );
       setTimeout(() => setListingToast(''), 3500);
       return;
     }
     if (room <= 0) {
       setListingToast(
-        `Your bag already has all ${stock} available "${p.name}".`
+        `Your bag already has all ${stock} available "${p.name}"${
+          option ? ` in ${option}` : ''
+        }.`
       );
       setTimeout(() => setListingToast(''), 3500);
       return;
@@ -3388,8 +3821,10 @@ export default function App() {
 
   const updateCartQty = (cartKey, delta) => {
     const target = cart.find((item) => item.cartKey === cartKey);
-    if (target && delta > 0 && roomToAdd(target) <= 0) {
-      setListingToast(`Only ${stockOf(target)} in stock for "${target.name}".`);
+    if (target && delta > 0 && roomToAdd(target, target.selectedOption) <= 0) {
+      setListingToast(
+        `Only ${stockOf(target, target.selectedOption)} in stock for "${target.name}".`
+      );
       setTimeout(() => setListingToast(''), 3500);
       return;
     }
@@ -3437,16 +3872,40 @@ export default function App() {
   const commitStockForOrder = async (items) => {
     const wanted = {};
     items.forEach((it) => {
-      wanted[it.id] = { product: it, qty: (wanted[it.id]?.qty || 0) + it.qty };
+      const option = it.selectedOption || '';
+      const key = `${it.id}||${option}`;
+      wanted[key] = {
+        product: it,
+        option,
+        qty: (wanted[key]?.qty || 0) + it.qty
+      };
     });
     const entries = Object.values(wanted);
 
-    for (const { product, qty } of entries) {
+    for (const { product, option, qty } of entries) {
+      const have = stockOf(product, option);
+      if (qty > have) {
+        throw new Error(
+          have <= 0
+            ? `"${product.name}"${option ? ` in ${option}` : ''} just sold out.`
+            : `Only ${have} of "${product.name}"${
+                option ? ` in ${option}` : ''
+              } left. Lower the quantity in your bag.`
+        );
+      }
+    }
+    // Several sizes of one pair together can not be more than the pair's total stock.
+    const perProduct = {};
+    entries.forEach(({ product, qty }) => {
+      perProduct[product.id] = {
+        product,
+        qty: (perProduct[product.id]?.qty || 0) + qty
+      };
+    });
+    for (const { product, qty } of Object.values(perProduct)) {
       if (qty > stockOf(product)) {
         throw new Error(
-          stockOf(product) <= 0
-            ? `"${product.name}" just sold out.`
-            : `Only ${stockOf(product)} of "${product.name}" left. Lower the quantity in your bag.`
+          `Only ${stockOf(product)} of "${product.name}" left. Lower the quantity in your bag.`
         );
       }
     }
@@ -3457,16 +3916,27 @@ export default function App() {
     });
     if (isSupabaseConfigured && communityItems.length > 0) {
       await purchaseListingStockInSupabase(
-        communityItems.map(({ product, qty }) => ({ id: product.id, qty }))
+        communityItems.map(({ product, option, qty }) => ({
+          id: product.id,
+          qty,
+          option
+        }))
       );
     }
 
     setUserListings((prev) =>
       prev.map((item) => {
-        const hit = wanted[item.id];
-        return hit
-          ? { ...item, stock: Math.max(0, (Number(item.stock) || 0) - hit.qty) }
-          : item;
+        const hits = entries.filter(({ product }) => product.id === item.id);
+        if (hits.length === 0) return item;
+        let stock = Number(item.stock) || 0;
+        const optionStocks = item.optionStocks ? { ...item.optionStocks } : null;
+        hits.forEach(({ option, qty }) => {
+          stock = Math.max(0, stock - qty);
+          if (optionStocks && option in optionStocks) {
+            optionStocks[option] = Math.max(0, optionStocks[option] - qty);
+          }
+        });
+        return { ...item, stock, ...(optionStocks ? { optionStocks } : {}) };
       })
     );
     setSoldCounts((prev) => {
@@ -3530,6 +4000,7 @@ export default function App() {
 
   const hasActiveFilters =
     category !== 'All' ||
+    genderFilter !== 'All' ||
     wishlistOnly ||
     query.trim() !== '';
 
@@ -3706,8 +4177,29 @@ export default function App() {
             className={`saved-pill-btn ${wishlistOnly ? 'active' : ''}`}
             aria-label={`Saved items (${savedCount})`}
             onClick={() => {
-              setWishlistOnly((prev) => !prev);
-              scrollToSection('catalog-storefront');
+              setCategory('All');
+              setGenderFilter('All');
+              setQuery('');
+              if (!wishlistOnly) {
+                // Open the wishlist and remember where the visitor was.
+                scrollBeforeWishlistRef.current = window.scrollY;
+                setWishlistOnly(true);
+                scrollToSection('catalog-storefront');
+                return;
+              }
+              // Heart again: back to the full list and to the previous spot.
+              setWishlistOnly(false);
+              const back = scrollBeforeWishlistRef.current;
+              scrollBeforeWishlistRef.current = null;
+              if (back === null) {
+                scrollToSection('catalog-storefront');
+              } else {
+                // Wait one tick so the full list is rendered before scrolling.
+                setTimeout(
+                  () => window.scrollTo({ top: back, behavior: 'smooth' }),
+                  60
+                );
+              }
             }}
           >
             <HeartCheck
@@ -4036,22 +4528,6 @@ export default function App() {
               </div>
 
               <div className="catalog-right-controls">
-                <form
-                  className="search"
-                  style={{ flex: '1 1 240px', minWidth: 200 }}
-                  onSubmit={(e) => e.preventDefault()}
-                >
-                  <input
-                    type="text"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    placeholder="Search sneakers, sellers, or location..."
-                    aria-label="Search sneakers"
-                  />
-                  <button type="submit" aria-label="Search">
-                    <Search solid size={16} color="#ffffff" />
-                  </button>
-                </form>
                 <div className="sort-control">
                   <span className="sort-label">SORT BY</span>
                   <div className="sort-select-wrap">
@@ -4109,6 +4585,33 @@ export default function App() {
                 </div>
 
                 <div className="filter-group">
+                  <div className="filter-label">GENDER</div>
+                  <ul className="category-list" role="radiogroup" aria-label="Gender">
+                    {['All', ...GENDERS].map((g) => {
+                      const selected = genderFilter === g;
+                      return (
+                        <li key={g}>
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            className={`category-option ${
+                              selected ? 'selected' : ''
+                            }`}
+                            onClick={() => setGenderFilter(g)}
+                          >
+                            <span className="radio-circle">
+                              {selected && <span className="radio-dot" />}
+                            </span>
+                            <span className="category-name">{g}</span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+
+                <div className="filter-group">
                   <div className="filter-label">CATEGORY</div>
                   <ul className="category-list">
                     {CATEGORIES.map((cat) => {
@@ -4158,10 +4661,7 @@ export default function App() {
                         currentUser
                       );
                       return (
-                        <article
-                          key={`${product.isUserListing ? 'listing' : 'catalog'}-${product.id}`}
-                          className="product-card"
-                        >
+                        <article key={product.id} className="product-card">
                           <div
                             className="card-media"
                             onClick={() => openQuickView(product)}
@@ -4318,12 +4818,17 @@ export default function App() {
                               <button
                                 type="button"
                                 className="add-btn"
-                                disabled={roomToAdd(product) <= 0}
+                                disabled={
+                                  isOwnListing(product) ||
+                                  roomToAdd(product) <= 0
+                                }
                                 onClick={() => {
                                   add(product);
                                 }}
                               >
-                                {stockOf(product) <= 0
+                                {isOwnListing(product)
+                                  ? 'Your listing'
+                                  : stockOf(product) <= 0
                                   ? 'Sold out'
                                   : roomToAdd(product) <= 0
                                   ? 'All in your bag'
@@ -4415,33 +4920,15 @@ export default function App() {
                 <div className="ryst-footer-links">
                   <div>
                     <h4>COLLECTIONS</h4>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        scrollToSection(
-                          'catalog-storefront',
-                          'Performance Series'
-                        )
-                      }
-                    >
-                      Performance Series
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        scrollToSection('catalog-storefront', 'Limited Edition')
-                      }
-                    >
-                      Limited Edition
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        scrollToSection('catalog-storefront', 'Kids Collection')
-                      }
-                    >
-                      Kids Collection
-                    </button>
+                    {COLLECTION_NAMES.map((name) => (
+                      <button
+                        key={name}
+                        type="button"
+                        onClick={() => scrollToSection('catalog-storefront', name)}
+                      >
+                        {name}
+                      </button>
+                    ))}
                   </div>
 
                   <div>
@@ -4725,6 +5212,93 @@ export default function App() {
               </div>
             )}
 
+            {activeThread &&
+              needsChatAuth &&
+              currentUser?.authProvider === 'google' &&
+              !chatUsePassword && (
+                <div className="chat-auth-form">
+                  <p>
+                    One quick step to turn on messaging: confirm your Google
+                    account <strong>{currentUser?.email}</strong>. No password
+                    needed.
+                  </p>
+                  <div className="chat-auth-google">
+                    <GoogleSignInButton
+                      onCredential={handleEnableMessagingWithGoogle}
+                      onError={(message) => setChatAuthError(message)}
+                    />
+                  </div>
+                  {chatAuthBusy && <p>Turning on messaging…</p>}
+                  {googleSupabaseIssue && !chatAuthError && (
+                    <div className="chat-send-error" role="alert">
+                      <span>Supabase said: {googleSupabaseIssue}</span>
+                    </div>
+                  )}
+                  {chatAuthError && (
+                    <div className="chat-send-error" role="alert">
+                      <span>{chatAuthError}</span>
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    className="chat-auth-link"
+                    onClick={() => {
+                      setChatUsePassword(true);
+                      setChatAuthError('');
+                    }}
+                  >
+                    Use a password instead
+                  </button>
+                </div>
+              )}
+
+            {activeThread &&
+              needsChatAuth &&
+              (currentUser?.authProvider !== 'google' || chatUsePassword) && (
+              <form className="chat-auth-form" onSubmit={handleEnableMessaging}>
+                <p>
+                  To send messages, confirm your password for{' '}
+                  <strong>{currentUser?.email}</strong>.
+                  {currentUser?.authProvider === 'google' &&
+                    ' Signed in with Google and have no password yet? Choose a new one and we will set it up.'}
+                </p>
+                <div className="chat-auth-row">
+                  <input
+                    type="password"
+                    value={chatAuthPassword}
+                    onChange={(e) => setChatAuthPassword(e.target.value)}
+                    placeholder="Password"
+                    autoComplete="current-password"
+                    aria-label="Password"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!chatAuthPassword || chatAuthBusy}
+                  >
+                    {chatAuthBusy ? '...' : 'Enable messaging'}
+                  </button>
+                </div>
+                {chatAuthError && (
+                  <div className="chat-send-error" role="alert">
+                    <span>{chatAuthError}</span>
+                  </div>
+                )}
+              </form>
+            )}
+
+            {activeThread && chatSendError && (
+              <div className="chat-send-error" role="alert">
+                <span>{chatSendError}</span>
+                <button
+                  type="button"
+                  onClick={() => setChatSendError('')}
+                  aria-label="Dismiss error"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
             {activeThread && (
               <form
                 className="chat-input-form"
@@ -4736,7 +5310,10 @@ export default function App() {
                 <input
                   type="text"
                   value={chatInput}
-                  onChange={(e) => setChatInput(e.target.value)}
+                  onChange={(e) => {
+                    setChatInput(e.target.value);
+                    if (chatSendError) setChatSendError('');
+                  }}
                   placeholder={`Write a message to ${chatCounterpartName}...`}
                   aria-label="Type your message"
                 />
@@ -4806,11 +5383,11 @@ export default function App() {
                       value={shoeCategory}
                       onChange={(e) => setShoeCategory(e.target.value)}
                     >
-                      <option value="Limited Edition">Limited Edition</option>
-                      <option value="Performance Series">
-                        Performance Series
-                      </option>
-                      <option value="Kids Collection">Kids Collection</option>
+                      {COLLECTION_NAMES.map((name) => (
+                        <option key={name} value={name}>
+                          {name}
+                        </option>
+                      ))}
                     </select>
                   </div>
                 </div>
@@ -4836,21 +5413,6 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="sell-field">
-                    <label htmlFor="shoe-stock">STOCK *</label>
-                    <input
-                      id="shoe-stock"
-                      type="number"
-                      inputMode="numeric"
-                      min="0"
-                      max={MAX_LISTING_STOCK}
-                      step="1"
-                      required
-                      value={shoeStock}
-                      onChange={(e) => setShoeStock(e.target.value)}
-                      placeholder="e.g. 2"
-                    />
-                  </div>
                 </div>
 
                 <div className="sell-field">
@@ -4928,23 +5490,81 @@ export default function App() {
                 </div>
 
                 <div className="sell-field">
-                  <label>AVAILABLE SIZES *</label>
-                  <div className="sell-size-pills">
-                    {AVAILABLE_SHOE_SIZES.map((sz) => {
-                      const active = shoeSizes.includes(sz);
-                      return (
-                        <button
-                          key={sz}
-                          type="button"
-                          className={`sell-size-pill ${
-                            active ? 'active' : ''
-                          }`}
-                          onClick={() => toggleShoeSize(sz)}
-                        >
-                          {sz}
-                        </button>
-                      );
-                    })}
+                  <label htmlFor="shoe-size-input">AVAILABLE SIZES & STOCK *</label>
+                  <div className="sell-size-chat">
+                    {shoeSizes.length > 0 && (
+                      <div className="sell-size-bubbles">
+                        {shoeSizes.map((entry) => (
+                          <span key={entry.label} className="sell-size-bubble">
+                            {entry.label}
+                            <em>{entry.stock} in stock</em>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${entry.label}`}
+                              onClick={() => removeShoeSize(entry.label)}
+                            >
+                              ✕
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <div className="sell-size-chatbar">
+                      <input
+                        id="shoe-size-input"
+                        type="text"
+                        autoComplete="off"
+                        maxLength={MAX_SIZE_LABEL_LENGTH}
+                        value={sizeDraft}
+                        onChange={(e) => {
+                          setSizeDraft(e.target.value);
+                          if (sizeError) setSizeError('');
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            addTypedSize();
+                          }
+                        }}
+                        placeholder="Size, e.g. US 8"
+                      />
+                      <span className="sell-size-count">
+                        {sizeDraft.length}/{MAX_SIZE_LABEL_LENGTH}
+                      </span>
+                      <input
+                        className="sell-size-stock"
+                        type="number"
+                        inputMode="numeric"
+                        min="1"
+                        max={MAX_LISTING_STOCK}
+                        step="1"
+                        aria-label="Stock for this size"
+                        value={sizeStockDraft}
+                        onChange={(e) => {
+                          setSizeStockDraft(e.target.value);
+                          if (sizeError) setSizeError('');
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            addTypedSize();
+                          }
+                        }}
+                        placeholder="Stock"
+                      />
+                      <button
+                        type="button"
+                        className="sell-size-send"
+                        aria-label="Save this size"
+                        onClick={addTypedSize}
+                      >
+                        ➤
+                      </button>
+                    </div>
+                    <small className={sizeError ? 'sell-size-hint error' : 'sell-size-hint'}>
+                      {sizeError ||
+                        'Type a size (up to 20 letters) and how many pairs you have, then press Enter. Example: US 8 with 2 stock. Add as many sizes as you need.'}
+                    </small>
                   </div>
                 </div>
 
@@ -4989,7 +5609,7 @@ export default function App() {
                         fontWeight: 700,
                       }}
                     >
-                      🔍 Scanning with Teachable Machine first, Gemini as support...
+                      🔍 Scanning, please wait up to 30 seconds…
                     </div>
                   )}
 
@@ -4999,21 +5619,21 @@ export default function App() {
                         marginTop: '10px',
                         padding: '10px 12px',
                         borderRadius: '10px',
-                        background: photoAiScan.verifiedAiBadge ? '#ecfdf5' : '#fffbeb',
+                        background: photoAiScan.verifiedAiBadge ? '#ecfdf5' : '#fef2f2',
                         border: `1px solid ${
-                          photoAiScan.verifiedAiBadge ? '#a7f3d0' : '#fde68a'
+                          photoAiScan.verifiedAiBadge ? '#a7f3d0' : '#fecaca'
                         }`,
-                        color: photoAiScan.verifiedAiBadge ? '#065f46' : '#92400e',
+                        color: photoAiScan.verifiedAiBadge ? '#065f46' : '#991b1b',
                         fontSize: '12px',
                         lineHeight: 1.45,
                       }}
                     >
                       <div style={{ fontWeight: 800, marginBottom: '2px' }}>
                         {photoAiScan.verifiedAiBadge
-                          ? '✓ REAL PHOTOS — EARNS \"VERIFIED AI\" BADGE'
+                          ? '✓ REAL PHOTOS — READY TO PUBLISH'
                           : photoAiScan.scanFailed
-                          ? '⚠ COULD NOT VERIFY PHOTO — LISTS WITHOUT \"VERIFIED AI\" BADGE'
-                          : '⚠ AI-GENERATED PHOTO — CAN SELL WITHOUT \"VERIFIED AI\" BADGE'}
+                          ? '✕ COULD NOT VERIFY PHOTO — CANNOT PUBLISH'
+                          : '✕ AI-GENERATED PHOTO — NOT ALLOWED'}
                       </div>
                       <div>{photoAiScan.reason || photoAiScan.geminiResult?.reason}</div>
                     </div>
@@ -5052,6 +5672,37 @@ export default function App() {
                 </div>
               </div>
 
+              {needsSellAuth && (
+                <div className="chat-auth-form sell-auth-box">
+                  {currentUser?.authProvider === 'google' ? (
+                    <>
+                      <p>
+                        One quick step before publishing: confirm your Google
+                        account <strong>{currentUser?.email}</strong>. No
+                        password needed, and your listing publishes right after.
+                      </p>
+                      <div className="chat-auth-google">
+                        <GoogleSignInButton
+                          onCredential={handleSellGoogleAuth}
+                          onError={(message) => setSellAuthError(message)}
+                        />
+                      </div>
+                      {sellAuthBusy && <p>Confirming and publishing…</p>}
+                    </>
+                  ) : (
+                    <p>
+                      Your secure login has expired. Sign out, sign in again,
+                      then publish.
+                    </p>
+                  )}
+                  {(sellAuthError || googleSupabaseIssue) && (
+                    <div className="chat-send-error" role="alert">
+                      <span>{sellAuthError || `Supabase said: ${googleSupabaseIssue}`}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {sellFormError && (
                 <div className="sell-form-error">{sellFormError}</div>
               )}
@@ -5068,17 +5719,20 @@ export default function App() {
                 <button
                   type="submit"
                   className="sell-submit-btn"
-                  disabled={isPublishing || isScanningPhoto}
+                  disabled={
+                    isPublishing || isScanningPhoto || Boolean(photoPublishBlock)
+                  }
+                  title={photoPublishBlock || undefined}
                 >
                   {isScanningPhoto
                     ? 'Scanning Photo...'
                     : isPublishing
                     ? editingListing
                       ? 'Saving Changes...'
-                      : 'Uploading Image & Saving to Supabase...'
+                      : 'Publishing...'
                     : editingListing
-                    ? 'Save Changes →'
-                    : 'Publish Listing to SoleSyndicate →'}
+                    ? 'Save Changes'
+                    : 'Publish'}
                 </button>
               </div>
             </form>
@@ -5114,54 +5768,37 @@ export default function App() {
                 const goTo = (i) => setQvImageIndex((i + total) % total);
                 return (
                   <>
-                    {/* Drag (mouse or finger) to slide through the photos */}
+                    {/* Drag (mouse or finger) to look left and right across the photo,
+                        and keep dragging to move on to the next photo */}
                     <div
-                      className={`qv-track ${qvDragging ? 'dragging' : ''} ${
-                        total > 1 ? 'draggable' : ''
-                      }`}
-                      style={{
-                        transform: `translateX(calc(${-activeIdx * 100}% + ${qvDragX}px))`
+                      ref={qvScrollRef}
+                      className={`qv-scroller ${qvDragging ? 'dragging' : ''}`}
+                      onScroll={(e) => {
+                        if (Date.now() < qvIgnoreScrollUntilRef.current) return;
+                        setQvImageIndex(qvActiveIndex(e.currentTarget));
                       }}
                       onPointerDown={(e) => {
-                        if (total < 2) return;
-                        qvSwipeStartRef.current = e.clientX;
+                        // Fingers scroll natively; the mouse needs this to drag.
+                        if (e.pointerType !== 'mouse' || e.button !== 0) return;
+                        qvMouseDragRef.current = {
+                          x: e.clientX,
+                          left: e.currentTarget.scrollLeft
+                        };
                         setQvDragging(true);
                         e.currentTarget.setPointerCapture?.(e.pointerId);
                       }}
                       onPointerMove={(e) => {
-                        const start = qvSwipeStartRef.current;
-                        if (start === null) return;
-                        let dx = e.clientX - start;
-                        // Rubber-band at the first and last photo
-                        if (
-                          (activeIdx === 0 && dx > 0) ||
-                          (activeIdx === total - 1 && dx < 0)
-                        ) {
-                          dx *= 0.3;
-                        }
-                        setQvDragX(dx);
+                        const drag = qvMouseDragRef.current;
+                        if (!drag) return;
+                        e.currentTarget.scrollLeft = drag.left - (e.clientX - drag.x);
                       }}
-                      onPointerUp={(e) => {
-                        const start = qvSwipeStartRef.current;
-                        qvSwipeStartRef.current = null;
+                      onPointerUp={() => {
+                        qvMouseDragRef.current = null;
                         setQvDragging(false);
-                        setQvDragX(0);
-                        if (start === null) return;
-                        const dx = e.clientX - start;
-                        const threshold = Math.min(
-                          70,
-                          e.currentTarget.offsetWidth * 0.15
-                        );
-                        if (dx < -threshold && activeIdx < total - 1) {
-                          setQvImageIndex(activeIdx + 1);
-                        } else if (dx > threshold && activeIdx > 0) {
-                          setQvImageIndex(activeIdx - 1);
-                        }
                       }}
                       onPointerCancel={() => {
-                        qvSwipeStartRef.current = null;
+                        qvMouseDragRef.current = null;
                         setQvDragging(false);
-                        setQvDragX(0);
                       }}
                     >
                       {gallery.map((src, i) => (
@@ -5396,8 +6033,17 @@ export default function App() {
                         type="button"
                         className={`qv-pill ${
                           selectedOption === opt ? 'active' : ''
-                        }`}
-                        onClick={() => setSelectedOption(opt)}
+                        } ${stockOf(quickViewProduct, opt) <= 0 ? 'sold-out' : ''}`}
+                        disabled={stockOf(quickViewProduct, opt) <= 0}
+                        title={
+                          stockOf(quickViewProduct, opt) <= 0
+                            ? `${opt} is sold out`
+                            : undefined
+                        }
+                        onClick={() => {
+                          setSelectedOption(opt);
+                          setModalQty(1);
+                        }}
                       >
                         {opt}
                       </button>
@@ -5407,7 +6053,7 @@ export default function App() {
               )}
 
               {(() => {
-                const stock = stockOf(quickViewProduct);
+                const stock = stockOf(quickViewProduct, selectedOption);
                 return (
                   <div
                     className={`qv-stock ${
@@ -5436,10 +6082,13 @@ export default function App() {
                   <button
                     type="button"
                     aria-label="Increase quantity"
-                    disabled={modalQty >= roomToAdd(quickViewProduct)}
+                    disabled={modalQty >= roomToAdd(quickViewProduct, selectedOption)}
                     onClick={() =>
                       setModalQty((q) =>
-                        Math.min(q + 1, Math.max(1, roomToAdd(quickViewProduct)))
+                        Math.min(
+                          q + 1,
+                          Math.max(1, roomToAdd(quickViewProduct, selectedOption))
+                        )
                       )
                     }
                   >
@@ -5450,13 +6099,18 @@ export default function App() {
                 <button
                   type="button"
                   className="qv-add-btn"
-                  disabled={roomToAdd(quickViewProduct) <= 0}
+                  disabled={
+                    isOwnListing(quickViewProduct) ||
+                    roomToAdd(quickViewProduct, selectedOption) <= 0
+                  }
                   onClick={() => {
                     add(quickViewProduct, modalQty, selectedOption);
                     closeQuickView();
                   }}
                 >
-                  {stockOf(quickViewProduct) <= 0
+                  {isOwnListing(quickViewProduct)
+                    ? 'This is your listing'
+                    : stockOf(quickViewProduct, selectedOption) <= 0
                     ? 'Sold out'
                     : roomToAdd(quickViewProduct) <= 0
                     ? 'All available are in your bag'
@@ -5637,10 +6291,10 @@ export default function App() {
                           <span>{item.qty}</span>
                           <button
                             type="button"
-                            disabled={roomToAdd(item) <= 0}
+                            disabled={roomToAdd(item, item.selectedOption) <= 0}
                             title={
-                              roomToAdd(item) <= 0
-                                ? `Only ${stockOf(item)} in stock`
+                              roomToAdd(item, item.selectedOption) <= 0
+                                ? `Only ${stockOf(item, item.selectedOption)} in stock`
                                 : undefined
                             }
                             onClick={() => updateCartQty(item.cartKey, 1)}
@@ -5720,6 +6374,16 @@ export default function App() {
                   type="button"
                   className="bag-checkout-btn"
                   onClick={async () => {
+                    // Own listings can't be bought (e.g. added before signing in).
+                    const ownItems = cart.filter((item) => isOwnListing(item));
+                    if (ownItems.length > 0) {
+                      setCart((old) => old.filter((item) => !isOwnListing(item)));
+                      setListingToast(
+                        `${OWN_LISTING_MSG} Removed "${ownItems[0].name}" from your bag.`
+                      );
+                      setTimeout(() => setListingToast(''), 5000);
+                      return;
+                    }
                     try {
                       await commitStockForOrder(cart);
                     } catch (err) {
@@ -5780,6 +6444,7 @@ export default function App() {
             setPendingChatProduct(null);
           }}
           onCompleteAuth={handleCompleteAuth}
+          onSupabaseIssue={setGoogleSupabaseIssue}
         />
       )}
 
@@ -5829,10 +6494,6 @@ export default function App() {
           orders={orders}
           favoritesCount={favorites.length}
           sellerReviewsMap={sellerReviewsMap}
-          writtenReviews={userReviews.filter(
-            (r) => r.reviewerEmail === currentUser.email.trim().toLowerCase()
-          )}
-          onDeleteReview={handleDeleteReview}
           onRateOrder={(order) =>
             setPurchaseReviewTargets(
               getPurchaseReviewTargets(order.items, currentUser)
