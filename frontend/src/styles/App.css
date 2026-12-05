@@ -37,6 +37,71 @@ body {
   flex-direction: column;
 }
 
+.floating-circle-btn {
+  position: fixed;
+  right: max(20px, env(safe-area-inset-right));
+  bottom: max(20px, env(safe-area-inset-bottom));
+  z-index: 10000;
+  display: grid;
+  width: 60px;
+  height: 60px;
+  place-items: center;
+  border: 1px solid var(--ss-ink);
+  border-radius: 50%;
+  background: var(--ss-accent);
+  color: var(--ss-ink);
+  box-shadow: 0 8px 24px rgba(17, 17, 17, 0.24);
+  cursor: pointer;
+  transition: transform 0.18s var(--ss-ease), box-shadow 0.18s ease;
+}
+
+.floating-circle-btn::after {
+  content: attr(aria-label);
+  position: absolute;
+  right: calc(100% + 12px);
+  top: 50%;
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--ss-ink);
+  color: var(--ss-paper);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(4px, -50%);
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+
+.floating-circle-btn:hover::after,
+.floating-circle-btn:focus-visible::after {
+  opacity: 1;
+  transform: translate(0, -50%);
+}
+
+.floating-circle-btn:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 12px 28px rgba(17, 17, 17, 0.3);
+}
+
+.floating-circle-btn:active {
+  transform: scale(0.94);
+}
+
+.floating-circle-btn:focus-visible {
+  outline: 3px solid var(--ss-focus);
+  outline-offset: 3px;
+}
+
+@media (max-width: 600px) {
+  .floating-circle-btn {
+    right: max(14px, env(safe-area-inset-right));
+    bottom: max(14px, env(safe-area-inset-bottom));
+    width: 54px;
+    height: 54px;
+  }
+}
+
 /* SCROLL-UP REVEAL ANIMATION FOR RISING CARDS & HEADERS */
 .scroll-up-item {
   opacity: 0;
@@ -1737,6 +1802,15 @@ nav button:hover {
 
 .add-btn:hover {
   background: #27272a;
+}
+
+.buy-now-btn {
+  margin-top: 8px;
+  background: #fe2c55;
+}
+
+.buy-now-btn:hover {
+  background: #e11d48;
 }
 
 /* CUSTOMER REVIEWS SECTION */
@@ -3613,6 +3687,119 @@ nav button:hover {
   cursor: pointer;
 }
 
+.bag-confirm-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 10001;
+  padding: 16px;
+}
+
+.bag-confirm-modal {
+  width: 100%;
+  max-width: 380px;
+  background: #16161f;
+  border: 1px solid #2e2e3d;
+  border-radius: 16px;
+  padding: 20px;
+  color: #f4f4f6;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+}
+
+.bag-confirm-modal h3 {
+  margin: 0 0 4px;
+  font-size: 1.1rem;
+}
+
+.bag-confirm-sub {
+  margin: 0 0 16px;
+  font-size: 0.88rem;
+  color: #a0a0b5;
+}
+
+.bag-confirm-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #101016;
+  border: 1px solid #262636;
+  border-radius: 12px;
+  padding: 10px;
+  margin-bottom: 18px;
+}
+
+.bag-confirm-img {
+  width: 64px;
+  height: 64px;
+  object-fit: cover;
+  border-radius: 8px;
+  background: #1e1e2b;
+}
+
+.bag-confirm-details {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.88rem;
+}
+
+.bag-confirm-price {
+  color: #fe2c55;
+  font-weight: 700;
+}
+
+.bag-confirm-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.bag-btn-cancel,
+.bag-btn-confirm {
+  flex: 1;
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+  border: none;
+}
+
+.bag-btn-cancel {
+  background: #23232f;
+  color: #d4d4e0;
+}
+
+.bag-btn-cancel:hover {
+  background: #2e2e3d;
+}
+
+.bag-btn-confirm {
+  background: #fe2c55;
+  color: #fff;
+}
+
+.bag-btn-confirm:hover {
+  filter: brightness(1.08);
+}
+
+.bag-confirm-toast {
+  position: fixed;
+  bottom: 24px;
+  right: 24px;
+  background: #16161f;
+  border: 1px solid #fe2c55;
+  color: #f4f4f6;
+  padding: 12px 18px;
+  border-radius: 999px;
+  font-size: 0.88rem;
+  font-weight: 500;
+  z-index: 1300;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+
 .catalog-right-controls {
   display: flex;
   align-items: center;
@@ -4101,6 +4288,28 @@ nav button:hover {
   box-shadow: 0 28px 70px rgba(0, 0, 0, 0.35);
 }
 
+.account-profile-modal {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.account-profile-modal .profile-banner-card,
+.account-profile-modal .profile-tabs {
+  flex-shrink: 0;
+}
+
+.account-profile-modal .profile-tab-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-gutter: stable;
+}
+
 .profile-banner-card {
   display: flex;
   align-items: center;
@@ -4152,6 +4361,20 @@ nav button:hover {
   font-size: 21px;
   font-weight: 800;
   color: #ffffff;
+}
+
+.profile-verified-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border: 1px solid #bbf7d0;
+  border-radius: 999px;
+  background: #ecfdf5;
+  color: #166534;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
 }
 
 .profile-handle-tag {
@@ -4259,6 +4482,30 @@ nav button:hover {
 
 .profile-tab-panel {
   min-height: 180px;
+}
+
+@media (max-width: 600px) {
+  .account-profile-modal {
+    width: 100%;
+    max-height: calc(100dvh - 40px);
+    padding: 16px 14px;
+    border-radius: 18px;
+  }
+
+  .account-profile-modal .profile-banner-card {
+    gap: 12px;
+    padding: 14px;
+  }
+
+  .account-profile-modal .profile-tabs {
+    gap: 6px;
+    margin: 12px 0;
+  }
+
+  .account-profile-modal .profile-tab-btn {
+    padding: 7px 10px;
+    font-size: 12px;
+  }
 }
 
 .profile-empty-box {

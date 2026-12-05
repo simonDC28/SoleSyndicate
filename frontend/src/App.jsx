@@ -1,3 +1,5 @@
+import CheckoutSheet from './components/transactions/CheckoutSheet';
+import OrdersHubModal from './components/transactions/OrdersHubModal';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -2065,7 +2067,10 @@ function AccountHubModal({
       aria-modal="true"
       aria-label="Member Account Hub"
     >
-      <div className="profile-modal" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="profile-modal account-profile-modal"
+        onClick={(e) => e.stopPropagation()}
+      >
         <button
           type="button"
           className="qv-close"
@@ -2087,9 +2092,9 @@ function AccountHubModal({
           <div className="profile-banner-info">
             <div className="profile-banner-name-row">
               <h2>{user.name}</h2>
-              {user.emailVerified && (
-                <span className="qv-verified-seller-pill">
-                  ✓ GOOGLE API VERIFIED
+              {user.emailVerified === true && (
+                <span className="profile-verified-badge" aria-label="Verified account">
+                  ✓ Verified
                 </span>
               )}
             </div>
@@ -2504,6 +2509,10 @@ export default function App() {
   const scrollBeforeWishlistRef = useRef(null);
   const [sortBy, setSortBy] = useState('featured');
   const [showCart, setShowCart] = useState(false);
+  const [checkoutProduct, setCheckoutProduct] = useState(null);
+  const [ordersHubTab, setOrdersHubTab] = useState(null);
+  const [pendingBagItem, setPendingBagItem] = useState(null);
+  const [bagToast, setBagToast] = useState('');
   const [activeNav, setActiveNav] = useState('Home');
   // Header look: 'light' over the photo, 'dark' on the second screen, 'solid' once scrolled past it
   const [navMode, setNavMode] = useState('light');
@@ -3284,6 +3293,7 @@ export default function App() {
     setShowAccountHub(false);
     setShowSellModal(false);
     setShowCart(false);
+    setOrdersHubTab(null);
 
     try {
       localStorage.removeItem(STORAGE_SESSION_KEY);
@@ -4381,12 +4391,48 @@ export default function App() {
           )
         : [...old, { ...p, cartKey, selectedOption: option, qty: addQty }];
     });
-    setListingToast(
-      addQty < qty
-        ? `Only ${stock} in stock. Added ${addQty} "${p.name}" to your bag.`
-        : `Added "${p.name}" to your bag.`
-    );
-    setTimeout(() => setListingToast(''), 3000);
+    return true;
+  };
+
+  const handleRequestAddToBag = (
+    shoe,
+    selectedSize = null,
+    quantity = 1,
+    { closeQuickViewOnConfirm = false, closeChatOnConfirm = false } = {}
+  ) => {
+    setPendingBagItem({
+      ...shoe,
+      selectedSize:
+        selectedSize ||
+        shoe.selectedSize ||
+        shoe.size ||
+        firstAvailableOption(shoe) ||
+        'US 9',
+      pendingQuantity: quantity,
+      closeQuickViewOnConfirm,
+      closeChatOnConfirm
+    });
+  };
+
+  const handleConfirmAddToBag = () => {
+    if (!pendingBagItem) return;
+
+    const {
+      pendingQuantity,
+      closeQuickViewOnConfirm,
+      closeChatOnConfirm,
+      ...shoe
+    } = pendingBagItem;
+    const added = add(shoe, pendingQuantity, shoe.selectedSize);
+    setPendingBagItem(null);
+    if (!added) return;
+
+    if (closeQuickViewOnConfirm) closeQuickView();
+    if (closeChatOnConfirm) setIsChatDrawerOpen(false);
+
+    const itemName = shoe.name || shoe.title || 'Sneaker';
+    setBagToast(`Added "${itemName}" to your bag`);
+    setTimeout(() => setBagToast(''), 2500);
   };
 
   const updateCartQty = (cartKey, delta) => {
@@ -4892,7 +4938,7 @@ export default function App() {
                         className="bs-quick-add"
                         onClick={(e) => {
                           e.stopPropagation();
-                          add(item);
+                          handleRequestAddToBag(item, firstAvailableOption(item));
                         }}
                       >
                         + QUICK ADD
@@ -5380,7 +5426,10 @@ export default function App() {
                                   roomToAdd(product) <= 0
                                 }
                                 onClick={() => {
-                                  add(product);
+                                  handleRequestAddToBag(
+                                    product,
+                                    firstAvailableOption(product)
+                                  );
                                 }}
                               >
                                 {isOwnListing(product)
@@ -5390,6 +5439,16 @@ export default function App() {
                                   : roomToAdd(product) <= 0
                                   ? 'All in your bag'
                                   : '+ Add to Bag'}
+                              </button>
+                              <button
+                                type="button"
+                                className="add-btn buy-now-btn"
+                                disabled={
+                                  isOwnListing(product) || stockOf(product) <= 0
+                                }
+                                onClick={() => setCheckoutProduct(product)}
+                              >
+                                Buy Now
                               </button>
                             </div>
                           </div>
@@ -5673,8 +5732,12 @@ export default function App() {
                     type="button"
                     className="chat-product-bag-btn"
                     onClick={() => {
-                      add(activeThreadProductObj);
-                      setIsChatDrawerOpen(false);
+                      handleRequestAddToBag(
+                        activeThreadProductObj,
+                        firstAvailableOption(activeThreadProductObj),
+                        1,
+                        { closeChatOnConfirm: true }
+                      );
                     }}
                   >
                     + Bag
@@ -6661,8 +6724,12 @@ export default function App() {
                     roomToAdd(quickViewProduct, selectedOption) <= 0
                   }
                   onClick={() => {
-                    add(quickViewProduct, modalQty, selectedOption);
-                    closeQuickView();
+                    handleRequestAddToBag(
+                      quickViewProduct,
+                      selectedOption,
+                      modalQty,
+                      { closeQuickViewOnConfirm: true }
+                    );
                   }}
                 >
                   {isOwnListing(quickViewProduct)
@@ -7072,6 +7139,114 @@ export default function App() {
           onSubmitReview={handleSubmitReview}
           onClose={() => setPurchaseReviewTargets([])}
         />
+      )}
+
+      {checkoutProduct && (
+        <CheckoutSheet
+          product={checkoutProduct}
+          onClose={() => setCheckoutProduct(null)}
+          onOrderComplete={() => {
+            setCheckoutProduct(null);
+            if (currentUser) setOrdersHubTab('BUYER');
+          }}
+        />
+      )}
+
+      {pendingBagItem && (
+        <div
+          className="bag-confirm-overlay"
+          onClick={() => setPendingBagItem(null)}
+        >
+          <div
+            className="bag-confirm-modal"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="bag-confirm-title"
+          >
+            <h3 id="bag-confirm-title">Confirm Add to Bag</h3>
+            <p className="bag-confirm-sub">
+              Add this sneaker to your shopping bag?
+            </p>
+
+            <div className="bag-confirm-item">
+              {pendingBagItem.image && (
+                <img
+                  src={pendingBagItem.image}
+                  alt={pendingBagItem.name || pendingBagItem.title}
+                  className="bag-confirm-img"
+                />
+              )}
+              <div className="bag-confirm-details">
+                <strong>
+                  {pendingBagItem.name || pendingBagItem.title || 'Sneaker'}
+                </strong>
+                <span>Size: {pendingBagItem.selectedSize}</span>
+                {pendingBagItem.pendingQuantity > 1 && (
+                  <span>Quantity: {pendingBagItem.pendingQuantity}</span>
+                )}
+                <span className="bag-confirm-price">
+                  ₱{Number(pendingBagItem.price || 0).toLocaleString()}
+                </span>
+              </div>
+            </div>
+
+            <div className="bag-confirm-actions">
+              <button
+                type="button"
+                className="bag-btn-cancel"
+                onClick={() => setPendingBagItem(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="bag-btn-confirm"
+                onClick={handleConfirmAddToBag}
+              >
+                Confirm Add to Bag
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {bagToast && (
+        <div className="bag-confirm-toast" role="status">
+          {bagToast}
+        </div>
+      )}
+
+      {currentUser && ordersHubTab && (
+        <OrdersHubModal
+          initialTab={ordersHubTab}
+          onClose={() => setOrdersHubTab(null)}
+        />
+      )}
+
+      {currentUser && !checkoutProduct && !quickViewProduct && !showCart && !pendingBagItem && (
+        <button
+          type="button"
+          className="floating-circle-btn"
+          aria-label="My Orders / Seller Center"
+          title="My Orders / Seller Center"
+          onClick={() => setOrdersHubTab('BUYER')}
+        >
+          <svg
+            viewBox="0 0 24 24"
+            width="26"
+            height="26"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M6 3.5h12v17l-2.5-1.4L12 20.5l-3.5-1.4L6 20.5v-17Z" />
+            <path d="M9 8h6m-6 4h6m-6 4h3" />
+          </svg>
+        </button>
       )}
     </div>
   );
