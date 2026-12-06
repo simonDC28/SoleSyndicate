@@ -25,10 +25,65 @@ const STATUS_META = {
   PENDING_SELLER: { label: 'Waiting for Seller', cls: 'warn' },
 };
 
+// "Dec 6, 2026, 10:29 AM"
+function formatOrderTime(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString('en-PH', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+// The dated steps shown under an order: when it was delivered, received, cancelled...
+function buildOrderTimeline(order, role, times) {
+  const t = times || {};
+  const lines = [];
+  if (t.delivered) lines.push(['Delivered', t.delivered]);
+  if (t.received) lines.push([role === 'SELLER' ? 'Buyer received' : 'Received', t.received]);
+
+  // When it was cancelled: the chat answer that cancelled it, else the order list's own log.
+  if (order.status === 'CANCELLED') {
+    const chatTimes = [t.notreceived, t.notdelivered, t.cancelled].filter(Boolean).sort();
+    const log = (order.order_status_logs || []).find((l) => l.to_status === 'CANCELLED');
+    const cancelledAt =
+      chatTimes[chatTimes.length - 1] || log?.created_at || order.updated_at || '';
+    if (cancelledAt) lines.push(['Cancelled', cancelledAt]);
+  }
+  return lines;
+}
+
+// Orders the member removed from their own list. This only tidies what they see;
+// it never cancels or deletes the order itself.
+const orderKey = (o) => String(o.order_number || o.id);
+const FINISHED_STATUSES = ['COMPLETED', 'CANCELLED', 'REFUNDED'];
+
+function hiddenStoreKey(userId, role) {
+  return `solesyndicate_hidden_orders:${userId || 'guest'}:${role}`;
+}
+function readHidden(userId, role) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(hiddenStoreKey(userId, role)) || '[]');
+    return new Set(Array.isArray(raw) ? raw : []);
+  } catch {
+    return new Set();
+  }
+}
+
 export default function OrdersHubModal({
   initialTab = 'BUYER',
   userId,
   orderDecisions = {},
+  chatOrders = [],
+  onChatOrderDelivery,
+  deliveryStates = {},
+  deliveryTimes = {},
+  onOrderReceipt,
+  onOrderCancelled,
   onClose,
 }) {
   const [role, setRole] = useState(initialTab);
@@ -38,6 +93,31 @@ export default function OrdersHubModal({
   const [expandedId, setExpandedId] = useState(null);
   const [busyId, setBusyId] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const [hidden, setHidden] = useState(() => readHidden(userId, initialTab));
+  const [confirmRemoveKey, setConfirmRemoveKey] = useState(null);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+
+  // Each view (My Orders / Seller Center) keeps its own removed list.
+  useEffect(() => {
+    setHidden(readHidden(userId, role));
+    setConfirmRemoveKey(null);
+    setConfirmClearAll(false);
+  }, [userId, role]);
+
+  const hideOrders = (keys) => {
+    setHidden((prev) => {
+      const next = new Set(prev);
+      keys.forEach((k) => next.add(k));
+      try {
+        localStorage.setItem(hiddenStoreKey(userId, role), JSON.stringify([...next]));
+      } catch {
+        /* storage blocked or full: the list is still cleared for this visit */
+      }
+      return next;
+    });
+    setConfirmRemoveKey(null);
+    setConfirmClearAll(false);
+  };
 
   const loadData = useCallback(async () => {
     setErrorMsg('');
@@ -109,16 +189,104 @@ export default function OrdersHubModal({
     }
     return o;
   };
-  const shownOrders = orders.map(withDecision);
+  // The seller's Delivered / Not Delivered and the buyer's Received /
+  // Not Received (all sent through the chat) move an order along.
+  //  - Received      -> Completed (buyer: "Received" tab)
+  //  - Not Received  -> Cancelled ("Cancel / Refund" tab, for buyer and seller)
+  const withDelivery = (o) => {
+    const state = deliveryStates[o.order_number];
+    if (!state || o.status === 'REFUNDED') return o;
+    if (state === 'notdelivered') {
+      return { ...o, status: 'CANCELLED', cancelReason: 'Seller reported: not delivered' };
+    }
+    if (state === 'delivered') {
+      return {
+        ...o,
+        status: role === 'SELLER' ? 'COMPLETED' : 'DELIVERED',
+      };
+    }
+    if (state === 'received') return { ...o, status: 'COMPLETED' };
+    // The buyer says it never arrived: the order is cancelled and sits under Cancel / Refund.
+    if (state === 'notreceived') {
+      return { ...o, status: 'CANCELLED', cancelReason: 'Buyer reported: not received' };
+    }
+    return o;
+  };
+  // Seller Center: once the seller accepted the order in chat (or an older
+  // order has no chat answer to wait for) and it is not delivered yet, it is
+  // "Delivering".
+  const withSellerStage = (o) => {
+    if (role !== 'SELLER') return o;
+    // Seller Center has no "Delivered" step: a delivered order is Completed.
+    if (o.status === 'DELIVERED') return { ...o, status: 'COMPLETED' };
+    const decision = orderDecisions[o.order_number];
+    if (
+      decision !== 'pending' &&
+      decision !== 'cancelled' &&
+      ['AWAITING_SHIPMENT', 'AWAITING_COLLECTION', 'IN_TRANSIT'].includes(o.status)
+    ) {
+      return { ...o, sellerStage: 'DELIVERING' };
+    }
+    return o;
+  };
+  // Seller Center also lists the orders buyers announced in the chat, so an
+  // accepted order shows up here even when the order list from the server
+  // does not include it.
+  const serverNumbers = new Set(orders.map((o) => o.order_number));
+  const chatExtra =
+    role === 'SELLER'
+      ? chatOrders
+          .filter((c) => !serverNumbers.has(c.order_number))
+          .map((c) => ({
+            id: `chat-${c.order_number}`,
+            fromChat: true,
+            threadKey: c.threadKey,
+            order_number: c.order_number,
+            status: 'AWAITING_SHIPMENT',
+            payment_method: 'COD',
+            payment_status: 'PENDING',
+            item_snapshot: { title: c.title, image: c.image },
+            shoe_size: c.size,
+            quantity: c.quantity,
+            grand_total: c.total,
+            seller_net_payout: Math.round(c.total * 0.95 * 100) / 100,
+            created_at: c.created_at,
+            order_status_logs: [],
+          }))
+      : [];
+  const shownOrders = [...orders, ...chatExtra]
+    .filter((o) => !hidden.has(orderKey(o)))
+    .sort((x, y) => new Date(y.created_at || 0) - new Date(x.created_at || 0))
+    .map(withDelivery)
+    .map(withDecision)
+    .map(withSellerStage)
+    .map((o) => ({
+      ...o,
+      timeline: buildOrderTimeline(o, role, deliveryTimes[o.order_number]),
+    }));
 
   const matchesFilter = (o, filter) => {
     if (filter === 'ALL') return true;
+    if (filter === 'DELIVERING') return o.sellerStage === 'DELIVERING';
+    if (role === 'BUYER') {
+      // My Orders has no To Pay / In Transit / Delivered tabs: those orders
+      // wait under "To Ship", and delivered ones sit under "Received".
+      if (filter === 'AWAITING_SHIPMENT') {
+        return ['UNPAID', 'AWAITING_SHIPMENT', 'AWAITING_COLLECTION', 'IN_TRANSIT'].includes(o.status);
+      }
+      if (filter === 'COMPLETED') return ['DELIVERED', 'COMPLETED'].includes(o.status);
+    }
     if (filter === 'ACTIVE') return ['PENDING_SELLER', 'UNPAID', 'AWAITING_SHIPMENT', 'AWAITING_COLLECTION', 'IN_TRANSIT', 'DELIVERED'].includes(o.status);
     if (filter === 'ISSUE') return ['CANCELLED', 'RETURN_REQUESTED', 'REFUNDED'].includes(o.status);
     return o.status === filter;
   };
 
   const filteredOrders = shownOrders.filter((o) => matchesFilter(o, statusFilter));
+  // "Clear all" only takes away finished orders (completed, cancelled, refunded).
+  // Orders still in progress are never cleared by it.
+  const finishedOrders = filteredOrders.filter((o) =>
+    FINISHED_STATUSES.includes(o.status)
+  );
 
   return (
     <div className="tx-overlay" {...backdropClose(onClose)}>
@@ -143,38 +311,26 @@ export default function OrdersHubModal({
             </select>
           </label>
 
-          {/* Seller transaction KPIs */}
-          {role === 'SELLER' && walletData && (
-            <div className="tx-kpi-grid">
-              <div className="tx-kpi">
-                <span>Pending Transactions</span>
-                <strong>{formatPHP(walletData.wallet.pending_escrow)}</strong>
-                <small>Funds pending delivery confirmation</small>
-              </div>
-              <div className="tx-kpi highlight">
-                <span>Available Payout</span>
-                <strong>{formatPHP(walletData.wallet.available_balance)}</strong>
-                <small>Withdrawable net earnings</small>
-              </div>
-              <div className="tx-kpi">
-                <span>Platform Fees (5%)</span>
-                <strong>{formatPHP(walletData.wallet.total_fees_paid)}</strong>
-                <small>SoleSyndicate commission</small>
-              </div>
-            </div>
-          )}
-
           {/* Filter Tabs */}
           <div className="tx-tabs">
             {[
               { id: 'ALL', label: 'All' },
               { id: 'UNPAID', label: 'To Pay' },
+              { id: 'DELIVERING', label: 'Delivering' },
               { id: 'AWAITING_SHIPMENT', label: 'To Ship' },
               { id: 'IN_TRANSIT', label: 'In Transit' },
               { id: 'DELIVERED', label: 'Delivered' },
-              { id: 'COMPLETED', label: 'Completed' },
+              { id: 'COMPLETED', label: role === 'BUYER' ? 'Received' : 'Completed' },
               { id: 'ISSUE', label: 'Cancel / Refund' },
-            ].map((t) => {
+            ]
+              // Seller Center has no To Pay / To Ship / In Transit tabs;
+              // "Delivering" is a Seller Center tab only.
+              .filter((t) =>
+                role === 'SELLER'
+                  ? !['UNPAID', 'AWAITING_SHIPMENT', 'IN_TRANSIT', 'DELIVERED'].includes(t.id)
+                  : !['DELIVERING', 'UNPAID', 'IN_TRANSIT', 'DELIVERED'].includes(t.id)
+              )
+              .map((t) => {
               // How many orders are in this tab (badge hidden when 0).
               const count = shownOrders.filter((o) => matchesFilter(o, t.id)).length;
               return (
@@ -205,8 +361,39 @@ export default function OrdersHubModal({
               <div className="tx-empty">No orders in this tab yet.</div>
             ) : (
               <div className="tx-order-list">
+                {finishedOrders.length > 0 && (
+                  <div className="tx-clear-row">
+                    {confirmClearAll ? (
+                      <div className="tx-confirm-box">
+                        <span>
+                          Remove {finishedOrders.length} completed or cancelled{' '}
+                          {finishedOrders.length === 1 ? 'order' : 'orders'} from this list?
+                          Orders still in progress will stay. This only clears your list.
+                        </span>
+                        <button
+                          className="tx-btn-confirm-remove"
+                          onClick={() => hideOrders(finishedOrders.map(orderKey))}
+                        >
+                          Yes, clear
+                        </button>
+                        <button className="tx-btn-ghost" onClick={() => setConfirmClearAll(false)}>
+                          Keep
+                        </button>
+                      </div>
+                    ) : (
+                      <button className="tx-btn-remove" onClick={() => setConfirmClearAll(true)}>
+                        Clear completed &amp; cancelled ({finishedOrders.length})
+                      </button>
+                    )}
+                  </div>
+                )}
                 {filteredOrders.map((order) => {
-                  const meta = STATUS_META[order.status] || { label: order.status, cls: 'info' };
+                  const meta =
+                    order.sellerStage === 'DELIVERING'
+                      ? { label: 'Delivering', cls: 'transit' }
+                      : role === 'BUYER' && order.status === 'COMPLETED'
+                      ? { label: 'Received', cls: 'ok' }
+                      : STATUS_META[order.status] || { label: order.status, cls: 'info' };
                   const isBusy = busyId === order.id;
                   const isExpanded = expandedId === order.id;
 
@@ -219,6 +406,21 @@ export default function OrdersHubModal({
                         </div>
                         <span className={`tx-status ${meta.cls}`}>{meta.label}</span>
                       </div>
+
+                      <div className="tx-order-dates">
+                        {order.created_at && (
+                          <span>Ordered: {formatOrderTime(order.created_at)}</span>
+                        )}
+                        {order.timeline.map(([label, at]) => (
+                          <span key={label}>
+                            {label}: {formatOrderTime(at)}
+                          </span>
+                        ))}
+                      </div>
+
+                      {order.cancelReason && order.status === 'CANCELLED' && (
+                        <div className="tx-muted tx-cancel-reason">{order.cancelReason}</div>
+                      )}
 
                       <div className="tx-product-row">
                         {order.item_snapshot?.image && (
@@ -266,14 +468,35 @@ export default function OrdersHubModal({
                               className="tx-btn-ghost"
                               disabled={isBusy}
                               onClick={() =>
-                                runAction(order.id, () =>
-                                  transitionOrder({
-                                    orderId: order.id,
-                                    nextStatus: 'CANCELLED',
-                                    actorRole: 'BUYER',
-                                    note: 'Buyer changed mind before shipment',
-                                  })
-                                )
+                                runAction(order.id, async () => {
+                                  let done = false;
+                                  let firstError = null;
+                                  try {
+                                    await transitionOrder({
+                                      orderId: order.id,
+                                      nextStatus: 'CANCELLED',
+                                      actorRole: 'BUYER',
+                                      note: 'Buyer changed mind before shipment',
+                                    });
+                                    done = true;
+                                  } catch (err) {
+                                    firstError = err;
+                                  }
+                                  // Tell the chat too: the seller sees it and the date and time are saved.
+                                  try {
+                                    await onOrderReceipt(order, 'cancelled');
+                                    done = true;
+                                  } catch (err) {
+                                    if (!done) throw firstError || err;
+                                  }
+                                  // The pairs go back into the product's stock.
+                                  try {
+                                    await onOrderCancelled?.(order);
+                                  } catch (stockErr) {
+                                    console.warn('Could not return stock:', stockErr);
+                                  }
+                                  setStatusFilter('ISSUE');
+                                })
                               }
                             >
                               Cancel Order
@@ -281,94 +504,153 @@ export default function OrdersHubModal({
                           )}
                           {role === 'BUYER' && order.status === 'DELIVERED' && (
                             <>
+                              <span className="tx-receive-q">Did you receive this order?</span>
                               <button
                                 className="tx-btn-ghost"
                                 disabled={isBusy}
                                 onClick={() =>
-                                  runAction(order.id, () =>
-                                    transitionOrder({
-                                      orderId: order.id,
-                                      nextStatus: 'RETURN_REQUESTED',
-                                      actorRole: 'BUYER',
-                                      note: 'Size/condition mismatch — return requested',
-                                    })
-                                  )
+                                  runAction(order.id, async () => {
+                                    await onOrderReceipt(order, 'notreceived');
+                                    // Show where the cancelled order went.
+                                    setStatusFilter('ISSUE');
+                                  })
                                 }
                               >
-                                Request Return
+                                Not Received
                               </button>
                               <button
                                 className="tx-btn-primary"
                                 disabled={isBusy}
                                 onClick={() =>
                                   runAction(order.id, () =>
-                                    transitionOrder({
-                                      orderId: order.id,
-                                      nextStatus: 'COMPLETED',
-                                      actorRole: 'BUYER',
-                                    })
+                                    onOrderReceipt(order, 'received')
                                   )
                                 }
                               >
-                                Confirm Delivery
+                                Received
                               </button>
                             </>
                           )}
 
                           {/* SELLER ACTIONS */}
-                          {role === 'SELLER' && order.status === 'AWAITING_SHIPMENT' && (
-                            <button
-                              className="tx-btn-primary"
-                              disabled={isBusy}
-                              onClick={() =>
-                                runAction(order.id, () =>
-                                  transitionOrder({
-                                    orderId: order.id,
-                                    nextStatus: 'AWAITING_COLLECTION',
-                                    actorRole: 'SELLER',
-                                    courier: order.shipping_method === 'EXPRESS' ? 'Flash Express' : 'J&T Express',
+                          {role === 'SELLER' && order.sellerStage === 'DELIVERING' && (
+                            <>
+                              <span className="tx-receive-q">Was it delivered?</span>
+                              <button
+                                className="tx-btn-ghost"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  runAction(order.id, async () => {
+                                    // The answer goes into the chat (so the buyer sees it and the
+                                    // order moves to Cancel / Refund), whether the order came
+                                    // from the chat or from the order list.
+                                    const threadKey =
+                                      order.threadKey ||
+                                      chatOrders.find(
+                                        (c) => c.order_number === order.order_number
+                                      )?.threadKey;
+                                    let posted = false;
+                                    if (threadKey) {
+                                      await onChatOrderDelivery(
+                                        { threadKey, order_number: order.order_number },
+                                        'notdelivered'
+                                      );
+                                      posted = true;
+                                    }
+                                    if (!order.fromChat) {
+                                      try {
+                                        await transitionOrder({
+                                          orderId: order.id,
+                                          nextStatus: 'CANCELLED',
+                                          actorRole: 'SELLER',
+                                          note: 'Delivery failed — parcel not delivered',
+                                        });
+                                        posted = true;
+                                      } catch (err) {
+                                        // The chat answer already cancels it on screen.
+                                        if (!posted) throw err;
+                                        console.warn('Order list not updated:', err.message);
+                                      }
+                                    }
+                                    if (!posted) {
+                                      throw new Error("Could not find this order's chat.");
+                                    }
+                                    // Show where the cancelled order went.
+                                    setStatusFilter('ISSUE');
                                   })
-                                )
-                              }
-                            >
-                              Arrange Shipment & Generate Tracking
-                            </button>
-                          )}
-                          {role === 'SELLER' && order.status === 'AWAITING_COLLECTION' && (
-                            <button
-                              className="tx-btn-primary"
-                              disabled={isBusy}
-                              onClick={() =>
-                                runAction(order.id, () =>
-                                  transitionOrder({
-                                    orderId: order.id,
-                                    nextStatus: 'IN_TRANSIT',
-                                    actorRole: 'SELLER',
+                                }
+                              >
+                                Not Delivered
+                              </button>
+                              <button
+                                className="tx-btn-primary"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  runAction(order.id, async () => {
+                                    // The answer goes into the chat so the date and time are
+                                    // saved and the buyer sees it.
+                                    const threadKey =
+                                      order.threadKey ||
+                                      chatOrders.find(
+                                        (c) => c.order_number === order.order_number
+                                      )?.threadKey;
+                                    let posted = false;
+                                    if (threadKey) {
+                                      await onChatOrderDelivery(
+                                        { threadKey, order_number: order.order_number },
+                                        'delivered'
+                                      );
+                                      posted = true;
+                                    }
+                                    if (order.fromChat) {
+                                      if (!posted) {
+                                        throw new Error("Could not find this order's chat.");
+                                      }
+                                      setStatusFilter('COMPLETED');
+                                      return;
+                                    }
+                                    try {
+                                      // Walk the order through the steps it has left.
+                                      const base = {
+                                        orderId: order.id,
+                                        actorRole: 'SELLER',
+                                      };
+                                      if (order.status === 'AWAITING_SHIPMENT') {
+                                        await transitionOrder({
+                                          ...base,
+                                          nextStatus: 'AWAITING_COLLECTION',
+                                          courier:
+                                            order.shipping_method === 'EXPRESS'
+                                              ? 'Flash Express'
+                                              : 'J&T Express',
+                                        });
+                                      }
+                                      if (order.status !== 'IN_TRANSIT') {
+                                        await transitionOrder({
+                                          ...base,
+                                          nextStatus: 'IN_TRANSIT',
+                                        });
+                                      }
+                                      await transitionOrder({
+                                        ...base,
+                                        nextStatus: 'DELIVERED',
+                                        note: 'Seller marked the parcel as delivered',
+                                      });
+                                    } catch (err) {
+                                      // The chat answer already completes it on screen.
+                                      if (!posted) throw err;
+                                      console.warn('Order list not updated:', err.message);
+                                    }
+                                    // Show where the completed order went.
+                                    setStatusFilter('COMPLETED');
                                   })
-                                )
-                              }
-                            >
-                              Simulate Courier Pickup
-                            </button>
+                                }
+                              >
+                                Delivered
+                              </button>
+                            </>
                           )}
-                          {role === 'SELLER' && order.status === 'IN_TRANSIT' && (
-                            <button
-                              className="tx-btn-primary"
-                              disabled={isBusy}
-                              onClick={() =>
-                                runAction(order.id, () =>
-                                  transitionOrder({
-                                    orderId: order.id,
-                                    nextStatus: 'DELIVERED',
-                                    actorRole: 'SELLER',
-                                  })
-                                )
-                              }
-                            >
-                              Simulate Delivered
-                            </button>
-                          )}
-                          {role === 'SELLER' && order.status === 'RETURN_REQUESTED' && (
+                          {role === 'SELLER' && order.status === 'RETURN_REQUESTED' && !order.fromChat && (
                             <button
                               className="tx-btn-danger"
                               disabled={isBusy}
@@ -387,6 +669,41 @@ export default function OrdersHubModal({
                             </button>
                           )}
                         </div>
+                      </div>
+
+                      <div className="tx-remove-row">
+                        {confirmRemoveKey === orderKey(order) ? (
+                          <div className="tx-confirm-box">
+                            <span>
+                              This order is still in progress. Remove it from your list? It stays
+                              active.
+                            </span>
+                            <button
+                              className="tx-btn-confirm-remove"
+                              onClick={() => hideOrders([orderKey(order)])}
+                            >
+                              Yes, remove
+                            </button>
+                            <button
+                              className="tx-btn-ghost"
+                              onClick={() => setConfirmRemoveKey(null)}
+                            >
+                              Keep
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            className="tx-btn-remove"
+                            disabled={isBusy}
+                            onClick={() =>
+                              FINISHED_STATUSES.includes(order.status)
+                                ? hideOrders([orderKey(order)])
+                                : setConfirmRemoveKey(orderKey(order))
+                            }
+                          >
+                            Remove
+                          </button>
+                        )}
                       </div>
 
                       {/* Audit Timeline */}

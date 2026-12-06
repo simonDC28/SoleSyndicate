@@ -13,8 +13,8 @@ import {
   Search
 } from 'pulsoicon-react';
 import './styles/App.css';
-import chatIllustration from './assets/chat.gif';
 import runningShoesIcon from './assets/running-shoes.png';
+import aiScanBanner from './assets/ai-scan-banner.jpg';
 import Portale from './portale/Portale';
 import AiShoeScanner from './components/scanner/AiShoeScanner';
 import LocationPin from './components/LocationPin';
@@ -63,6 +63,7 @@ import {
   fetchUserMessagesFromSupabase,
   isSupabaseConfigured,
   purchaseListingStockInSupabase,
+  restoreListingStockInSupabase,
   saveUserAccountToSupabase,
   sendMessageInSupabase,
   subscribeToListings,
@@ -580,6 +581,101 @@ function buildOrderDecisions(threads) {
       result[no] = status;
     });
   return result;
+}
+// Delivery answers the seller posts in the chat once an accepted order is on
+// its way. They are chat messages so the buyer sees them too, and so the
+// Seller Center can rebuild its order list from the chat.
+const ORDER_DELIVERED_PREFIX = '📦 Order delivered';
+const ORDER_NOT_DELIVERED_PREFIX = '🚫 Order not delivered';
+// The buyer's answer once the seller says it was delivered.
+const ORDER_RECEIVED_PREFIX = '📬 Order received';
+const ORDER_NOT_RECEIVED_PREFIX = '⚠️ Order not received';
+// order number -> 'delivered' | 'notdelivered' | 'received' | 'notreceived'
+// (the latest answer in the chats wins).
+function buildOrderDeliveryStates(threads) {
+  const answers = [];
+  Object.values(threads || {}).forEach((thread) => {
+    (thread.messages || []).forEach((msg, idx) => {
+      const text = String(msg.text || '').trimStart();
+      const no = extractOrderNumber(text);
+      if (!no) return;
+      let state = '';
+      if (text.startsWith(ORDER_DELIVERED_PREFIX)) state = 'delivered';
+      else if (text.startsWith(ORDER_NOT_DELIVERED_PREFIX)) state = 'notdelivered';
+      else if (text.startsWith(ORDER_RECEIVED_PREFIX)) state = 'received';
+      else if (text.startsWith(ORDER_NOT_RECEIVED_PREFIX)) state = 'notreceived';
+      if (state) answers.push({ no, state, at: msg.createdAt || '', idx });
+    });
+  });
+  const result = {};
+  answers
+    .sort((x, y) => String(x.at).localeCompare(String(y.at)) || x.idx - y.idx)
+    .forEach(({ no, state }) => {
+      result[no] = state;
+    });
+  return result;
+}
+// order number -> { delivered, notdelivered, received, notreceived, cancelled }: when each delivery /
+// receipt answer was sent in the chat (the latest one of each kind), for the Orders Hub.
+function buildOrderDeliveryTimes(threads) {
+  const times = {};
+  const kinds = [
+    ['delivered', ORDER_DELIVERED_PREFIX],
+    ['notdelivered', ORDER_NOT_DELIVERED_PREFIX],
+    ['received', ORDER_RECEIVED_PREFIX],
+    ['notreceived', ORDER_NOT_RECEIVED_PREFIX],
+    ['cancelled', ORDER_CANCELLED_PREFIX]
+  ];
+  Object.values(threads || {}).forEach((thread) => {
+    (thread.messages || []).forEach((msg) => {
+      const text = String(msg.text || '').trimStart();
+      const no = extractOrderNumber(text);
+      if (!no) return;
+      const kind = kinds.find(([, prefix]) => text.startsWith(prefix));
+      if (!kind) return;
+      const at = msg.createdAt || '';
+      const bucket = (times[no] = times[no] || {});
+      if (!bucket[kind[0]] || String(at).localeCompare(String(bucket[kind[0]])) >= 0) {
+        bucket[kind[0]] = at;
+      }
+    });
+  });
+  return times;
+}
+const PURCHASE_TEXT_RE =
+  /purchased (.+?) \((\d+) pairs?(?:, (.+?))?\) for ₱([\d,.]+)/;
+// Orders this member sells, read from the purchase messages in their chats.
+function buildSellerChatOrders(threads, myEmail) {
+  const me = String(myEmail || '').trim().toLowerCase();
+  const byNo = {};
+  Object.values(threads || {}).forEach((thread) => {
+    if (String(thread.sellerEmail || '').trim().toLowerCase() !== me) return;
+    (thread.messages || []).forEach((msg) => {
+      const text = String(msg.text || '').trimStart();
+      const no = extractOrderNumber(text);
+      if (!no) return;
+      if (isPurchaseMessage(text)) {
+        const m = text.match(PURCHASE_TEXT_RE);
+        byNo[no] = {
+          ...(byNo[no] || {}),
+          order_number: no,
+          threadKey: thread.threadKey,
+          buyerName: msg.senderName || thread.buyerName || '',
+          title: m ? m[1] : thread.listingName || 'Order',
+          quantity: m ? Number(m[2]) : 1,
+          size: m && m[3] ? m[3] : '',
+          total: m ? Number(m[4].replace(/,/g, '')) : Number(thread.listingPrice || 0),
+          image: thread.listingImage || '',
+          created_at: msg.createdAt || ''
+        };
+      } else if (text.startsWith(ORDER_DELIVERED_PREFIX)) {
+        byNo[no] = { ...(byNo[no] || {}), deliveryResult: 'delivered' };
+      } else if (text.startsWith(ORDER_NOT_DELIVERED_PREFIX)) {
+        byNo[no] = { ...(byNo[no] || {}), deliveryResult: 'notdelivered' };
+      }
+    });
+  });
+  return Object.values(byNo).filter((o) => o.threadKey);
 }
 const FEEDBACK_TITLES = {
   5: 'LOVING SOLESYNDICATE',
@@ -2544,15 +2640,44 @@ function AccountHubModal({
                 </div>
               ) : (
                 <div className="profile-items-list">
-                  {userListings.map((item) => (
+                  {userListings.map((item) => {
+                    // How many pairs are left (all sizes together) and per size.
+                    const perSize = item.optionStocks || null;
+                    const sizeSum = perSize
+                      ? Object.values(perSize).reduce((a, v) => a + (Number(v) || 0), 0)
+                      : null;
+                    const stockNum = Number(item.stock);
+                    const pairsLeft = Number.isFinite(stockNum)
+                      ? Math.max(0, Math.floor(stockNum))
+                      : sizeSum ?? 1;
+                    const isSoldOut = pairsLeft <= 0;
+                    return (
                     <div key={item.id} className="profile-list-card">
                       <img src={item.image} alt={item.name} />
                       <div className="profile-list-info">
                         <span className="brand-pill">{item.brand}</span>
                         <h4>{item.name}</h4>
                         <p>
-                          {formatPeso(item.price)} • Sizes: {(item.options || []).join(', ')}
+                          {formatPeso(item.price)} • Sizes:{' '}
+                          {(item.options || [])
+                            .map((o) =>
+                              perSize && o in perSize
+                                ? `${o} (${Math.max(0, Number(perSize[o]) || 0)})`
+                                : o
+                            )
+                            .join(', ')}
                         </p>
+                        <span
+                          className={`profile-stock-badge ${
+                            isSoldOut ? 'sold-out' : pairsLeft <= 3 ? 'low' : 'in-stock'
+                          }`}
+                        >
+                          {isSoldOut
+                            ? 'Sold out'
+                            : pairsLeft <= 3
+                              ? `Only ${pairsLeft} left`
+                              : `${pairsLeft} in stock`}
+                        </span>
                       </div>
                       <div className="profile-list-actions">
                         <button
@@ -2574,7 +2699,8 @@ function AccountHubModal({
                         </button>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </>
@@ -2948,6 +3074,11 @@ export default function App() {
   const [chatThreads, setChatThreads] = useState({});
   const [activeThreadKey, setActiveThreadKey] = useState(null);
   const [isChatDrawerOpen, setIsChatDrawerOpen] = useState(false);
+  // 'list' = all conversations, 'chat' = one open conversation.
+  const [chatView, setChatView] = useState('chat');
+  const [chatFilter, setChatFilter] = useState('all');
+  // When each conversation was last read here, to show unread badges.
+  const [chatReadAt, setChatReadAt] = useState({});
   const [waitingSellerProduct, setWaitingSellerProduct] = useState(null);
   const [chatInput, setChatInput] = useState('');
   const [isSendingMessage, setIsSendingMessage] = useState(false);
@@ -3393,6 +3524,7 @@ export default function App() {
     setQuickViewProduct(null);
     setShowCart(false);
     setChatInput('');
+    setChatView('chat');
 
     if (myEmail === sellerEmail) {
       const matchingBuyerThreads = Object.values(chatThreads).filter(
@@ -3474,6 +3606,8 @@ export default function App() {
     }
 
     const threads = Object.values(chatThreads);
+    setChatView('list');
+    setChatFilter('all');
     if (threads.length > 0) {
       const latest = threads[threads.length - 1];
       setWaitingSellerProduct(null);
@@ -3674,6 +3808,51 @@ export default function App() {
       chatMessagesEndRef.current.scrollIntoView({ behavior: 'smooth' });
     }
   }, [isChatDrawerOpen, activeThreadKey, chatThreads]);
+
+  // Unread badges: remember when each conversation was last read on this device.
+  const chatReadStoreKey = `solesyndicate_chat_read:${(currentUser?.email || '')
+    .trim()
+    .toLowerCase()}`;
+  useEffect(() => {
+    if (!currentUser?.email) {
+      setChatReadAt({});
+      return;
+    }
+    let saved = {};
+    try {
+      saved = JSON.parse(localStorage.getItem(chatReadStoreKey) || '{}') || {};
+    } catch {
+      saved = {};
+    }
+    // First time on this device: what is already here counts as read.
+    if (!saved.__start) saved.__start = new Date().toISOString();
+    setChatReadAt(saved);
+    try {
+      localStorage.setItem(chatReadStoreKey, JSON.stringify(saved));
+    } catch {
+      /* storage blocked: badges just reset next visit */
+    }
+  }, [chatReadStoreKey]);
+
+  useEffect(() => {
+    if (!isChatDrawerOpen || chatView !== 'chat' || !activeThreadKey) return;
+    const msgs = chatThreads[activeThreadKey]?.messages || [];
+    const newest = msgs.reduce(
+      (latest, m) => (m.createdAt && m.createdAt > latest ? m.createdAt : latest),
+      ''
+    );
+    if (!newest) return;
+    setChatReadAt((prev) => {
+      if (prev[activeThreadKey] && prev[activeThreadKey] >= newest) return prev;
+      const next = { ...prev, [activeThreadKey]: newest };
+      try {
+        localStorage.setItem(chatReadStoreKey, JSON.stringify(next));
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+  }, [isChatDrawerOpen, chatView, activeThreadKey, chatThreads, chatReadStoreKey]);
 
   useEffect(() => {
     const measureHeader = () => {
@@ -3895,6 +4074,165 @@ export default function App() {
         : `${ORDER_CANCELLED_PREFIX} by ${myName}.${orderText}`;
     await sendChatMessage(text);
     if (draft) setChatInput(draft); // keep anything already typed
+  };
+
+  // Seller Center: tell the buyer in the chat that an accepted order was
+  // delivered / not delivered.
+  const postOrderDelivery = async (chatOrder, result) => {
+    if (!currentUser || !chatOrder?.threadKey) return;
+    const thread = chatThreads[chatOrder.threadKey];
+    if (!thread) throw new Error('Could not find this order\'s chat.');
+    const myEmail = currentUser.email.trim().toLowerCase();
+    const myName = currentUser.name || myEmail.split('@')[0];
+    const prefix = {
+      delivered: ORDER_DELIVERED_PREFIX,
+      notdelivered: ORDER_NOT_DELIVERED_PREFIX,
+      received: ORDER_RECEIVED_PREFIX,
+      notreceived: ORDER_NOT_RECEIVED_PREFIX,
+      cancelled: ORDER_CANCELLED_PREFIX
+    }[result];
+    const text = `${prefix} by ${myName}. Order ${chatOrder.order_number}.`;
+    const savedRow = await sendMessageInSupabase({
+      listing_id: thread.listingId,
+      listing_name: thread.listingName,
+      listing_image: thread.listingImage,
+      listing_price: thread.listingPrice,
+      seller_email: thread.sellerEmail,
+      seller_name: thread.sellerName,
+      buyer_email: thread.buyerEmail,
+      buyer_name: thread.buyerName,
+      sender_email: myEmail,
+      sender_name: myName,
+      buyer_user_id: thread.buyerUserId,
+      seller_user_id: thread.sellerUserId,
+      message_text: text
+    });
+    const msgObj = {
+      id: savedRow.id,
+      senderEmail: myEmail,
+      senderName: myName,
+      text,
+      time: formatMessageTimestamp(savedRow.created_at),
+      createdAt: savedRow.created_at
+    };
+    setChatThreads((prev) => {
+      const existing = prev[chatOrder.threadKey] || thread;
+      if (existing.messages.some((m) => m.id === msgObj.id)) return prev;
+      return {
+        ...prev,
+        [chatOrder.threadKey]: {
+          ...existing,
+          messages: [...existing.messages, msgObj]
+        }
+      };
+    });
+  };
+
+  // My Orders: the buyer answers "Did you receive this order?" in the chat so
+  // the seller sees it too.
+  // A buyer cancelled an order: the pairs go back into the product's stock.
+  const returnStockForCancelledOrder = async (order) => {
+    const orderKey = String(order.id || order.order_number || '');
+    if (!orderKey) return;
+
+    // Never give the same order's stock back twice.
+    const STORE_KEY = 'solesyndicate_stock_restored_orders';
+    let done = [];
+    try {
+      done = JSON.parse(localStorage.getItem(STORE_KEY) || '[]');
+    } catch {
+      done = [];
+    }
+    if (done.includes(orderKey)) return;
+    try {
+      localStorage.setItem(STORE_KEY, JSON.stringify([...done, orderKey].slice(-500)));
+    } catch {
+      /* storage can be full or blocked; the database still guards against a repeat */
+    }
+
+    const qty = Math.max(1, Math.floor(Number(order.quantity) || 1));
+    const option = order.shoe_size || '';
+    const listingId = String(order.listing_id || '');
+    const live = allProducts.find((x) => String(x.id) === listingId);
+
+    // Community listing: the database adds the pairs back for everyone.
+    if (isSupabaseConfigured && (!live || live.isUserListing)) {
+      try {
+        await restoreListingStockInSupabase(order.id);
+      } catch (err) {
+        if (err.message === 'RESTORE_STOCK_NOT_SET_UP') {
+          setListingToast(
+            'Order cancelled. To put the stock back for everyone, run supabase/migrations/202612100001_restore_stock.sql in Supabase.'
+          );
+          setTimeout(() => setListingToast(''), 8000);
+        } else {
+          console.warn('Could not restore stock in the database:', err.message);
+        }
+      }
+    }
+
+    // Show the new stock on screen right away.
+    if (live && live.isUserListing) {
+      setUserListings((prev) =>
+        prev.map((item) => {
+          if (String(item.id) !== listingId) return item;
+          const optionStocks = item.optionStocks ? { ...item.optionStocks } : null;
+          if (optionStocks && option in optionStocks) {
+            optionStocks[option] = (Number(optionStocks[option]) || 0) + qty;
+          }
+          return {
+            ...item,
+            stock: (Number(item.stock) || 0) + qty,
+            ...(optionStocks ? { optionStocks } : {})
+          };
+        })
+      );
+    } else if (live) {
+      setSoldCounts((prev) => ({
+        ...prev,
+        [live.id]: Math.max(0, (prev[live.id] || 0) - qty)
+      }));
+    }
+  };
+
+  const postOrderReceipt = async (order, result) => {
+    let threadKey = '';
+    Object.values(chatThreads).forEach((thread) => {
+      if (
+        !threadKey &&
+        (thread.messages || []).some(
+          (m) =>
+            isPurchaseMessage(m.text) &&
+            extractOrderNumber(m.text) === order.order_number
+        )
+      ) {
+        threadKey = thread.threadKey;
+      }
+    });
+    if (!threadKey) throw new Error("Could not find this order's chat.");
+    await postOrderDelivery({ threadKey, order_number: order.order_number }, result);
+    if (result === 'received') {
+      // Offer the optional seller review.
+      const title = order.item_snapshot?.title || 'your order';
+      const product = allProducts.find(
+        (x) => String(x.id) === String(order.listing_id)
+      );
+      const targets = product
+        ? getPurchaseReviewTargets([{ ...product, name: title }], currentUser)
+        : [
+            {
+              sellerName: order.seller_name || 'Seller',
+              sellerEmail: '',
+              location: '',
+              shoes: [title]
+            }
+          ];
+      if (targets.length > 0) {
+        setHubAfterReview(true);
+        setOrdersHubTab(null);
+        setPurchaseReviewTargets(targets);
+      }
+    }
   };
 
   // One-time step: give this member a Supabase login, then send the waiting message.
@@ -4275,7 +4613,19 @@ export default function App() {
     } else if (sortBy === 'reviews') {
       sorted.sort((a, b) => b.reviews - a.reviews);
     }
-    return sorted;
+
+    // Sold-out pairs always go to the bottom (the order inside each group stays the same).
+    const isSoldOut = (p) => {
+      if (p.isUserListing) {
+        const n = Number(p.stock);
+        return Number.isFinite(n) ? n <= 0 : false;
+      }
+      return DEFAULT_CATALOG_STOCK - (soldCounts[p.id] || 0) <= 0;
+    };
+    return [
+      ...sorted.filter((p) => !isSoldOut(p)),
+      ...sorted.filter((p) => isSoldOut(p))
+    ];
   }, [
     allProducts,
     category,
@@ -4283,7 +4633,8 @@ export default function App() {
     wishlistOnly,
     favorites,
     query,
-    sortBy
+    sortBy,
+    soldCounts
   ]);
 
   const toggleFavorite = (id) => {
@@ -5128,6 +5479,41 @@ export default function App() {
   const activeThreadsList = Object.values(chatThreads);
   const activeThread = activeThreadKey ? chatThreads[activeThreadKey] : null;
   const myEmailLower = (currentUser?.email || '').trim().toLowerCase();
+
+  // ---- Conversation list (the "all chats" screen) ----
+  const threadOtherName = (t) =>
+    t.sellerEmail === myEmailLower ? t.buyerName : t.sellerName;
+  const threadOtherEmail = (t) =>
+    t.sellerEmail === myEmailLower ? t.buyerEmail : t.sellerEmail;
+  const threadLastMessage = (t) =>
+    (t.messages || [])[(t.messages || []).length - 1] || null;
+  const threadUnreadCount = (t) => {
+    const readAt = chatReadAt[t.threadKey] || chatReadAt.__start || '';
+    return (t.messages || []).filter(
+      (m) =>
+        m.senderEmail !== myEmailLower &&
+        m.createdAt &&
+        m.createdAt > readAt
+    ).length;
+  };
+  const sortedChatThreads = [...activeThreadsList].sort((a, b) =>
+    String(threadLastMessage(b)?.createdAt || '').localeCompare(
+      String(threadLastMessage(a)?.createdAt || '')
+    )
+  );
+  const chatListThreads = sortedChatThreads.filter((t) => {
+    if (chatFilter === 'unread') return threadUnreadCount(t) > 0;
+    return true;
+  });
+  const totalUnreadChats = activeThreadsList.reduce(
+    (sum, t) => sum + threadUnreadCount(t),
+    0
+  );
+  const openChatThread = (threadKey) => {
+    setWaitingSellerProduct(null);
+    setActiveThreadKey(threadKey);
+    setChatView('chat');
+  };
   const isCurrentUserSellerInThread =
     activeThread && activeThread.sellerEmail === myEmailLower;
   const chatCounterpartName = activeThread
@@ -5186,8 +5572,8 @@ export default function App() {
           {[
             { label: 'Home', target: 'top-hero', cat: null },
             { label: 'Special Deals', target: 'kids-promo-section', cat: null },
+            { label: 'AI Scan', target: 'sustainability-section', cat: null },
             { label: 'Collection', target: 'catalog-storefront', cat: 'All' },
-            { label: 'About Us', target: 'sustainability-section', cat: null },
             { label: 'Contact Us', target: 'footer-contact', cat: null }
           ].map((item) => {
             const shownActive =
@@ -5282,13 +5668,18 @@ export default function App() {
           <button
             type="button"
             className="inbox-pill-btn"
-            aria-label={`Messages (${activeThreadsList.length})`}
+            aria-label={
+              totalUnreadChats > 0
+                ? `Messages (${totalUnreadChats} unread)`
+                : 'Messages'
+            }
             onClick={openMessagesInbox}
           >
             <Message2 solid color="#111111" size={21} />
-            {activeThreadsList.length > 0 && (
+            {/* Counts unread messages: goes down as you read, up when someone chats you. */}
+            {totalUnreadChats > 0 && (
               <span className="inbox-pill-count">
-                {activeThreadsList.length}
+                {totalUnreadChats > 9 ? '9+' : totalUnreadChats}
               </span>
             )}
           </button>
@@ -5573,32 +5964,60 @@ export default function App() {
         <section id="sustainability-section" className="sustain-banner">
           <div className="sustain-banner-inner">
             <div className="sustain-left scroll-up-item" data-scroll-up>
-              <h2>Committed to Sustainability</h2>
+              <span className="sustain-ai-badge">SOLE SYNDICATE AI FEATURE</span>
+              <h2>Authenticity, One Scan Away.</h2>
               <p>
-                Featuring recycled uppers, bio-based EVA midsoles, and verified
-                circular footwear programs across all our partner brands.
+                Instantly scan your sneakers with our AI-powered shoe
+                authentication system to check whether they&apos;re authentic
+                or potentially counterfeit.
               </p>
+              <div className="sustain-ai-feature">
+                <svg
+                  viewBox="0 0 24 24"
+                  width="20"
+                  height="20"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2" />
+                  <path d="M8 12h8" />
+                </svg>
+                <span>AI-Powered Shoe Scanner</span>
+              </div>
+              <small className="sustain-ai-tagline">
+                VERIFY BEFORE YOU BUY. SCAN WITH CONFIDENCE.
+              </small>
             </div>
 
             <div className="sustain-center scroll-up-item" data-scroll-up>
               <img
-                src="https://images.unsplash.com/photo-1587563871167-1ee9c731aefb?auto=format&fit=crop&w=900&q=85"
-                alt="Recycled Trail Runner"
+                src={aiScanBanner}
+                alt="Phone scanning a sneaker with an authentic check mark"
                 className="sustain-shoe-img"
               />
             </div>
 
             <div className="sustain-right scroll-up-item" data-scroll-up>
               <p className="sustain-note">
-                Every pair ships in 100% post-consumer recycled packaging with
-                verified authenticity documentation.
+                Snap the shoe and its size tag, and get a REAL or FAKE result
+                with a confidence score in seconds.
               </p>
               <button
                 type="button"
                 className="sustain-read-btn"
-                onClick={() => setShowSustainabilityModal(true)}
+                onClick={() => {
+                  if (currentUser) {
+                    window.dispatchEvent(new Event('open-ai-scanner'));
+                  } else {
+                    setAuthModalMode('login');
+                  }
+                }}
               >
-                READ IMPACT REPORT
+                TRY THE AI SCANNER
               </button>
             </div>
           </div>
@@ -6178,7 +6597,7 @@ export default function App() {
 
             <div className="ryst-footer-bottom">
               <span>© {new Date().getFullYear()} SoleSyndicate Storefront</span>
-              <span>Authentic Multi-Brand Sneaker Marketplace</span>
+              <span>Authentic Multi-Brand Marketplace</span>
             </div>
           </div>
         </footer>
@@ -6197,20 +6616,145 @@ export default function App() {
             className="chat-drawer"
             onClick={(e) => e.stopPropagation()}
           >
+            {chatView === 'list' ? (
+              <>
+                <div className="chat-header">
+                  <div className="chat-seller-identity">
+                    <div>
+                      <h3 className="chat-list-title">Chat</h3>
+                      <div className="chat-seller-sub">
+                        {activeThreadsList.length}{' '}
+                        {activeThreadsList.length === 1 ? 'conversation' : 'conversations'}
+                        {totalUnreadChats > 0 && ` • ${totalUnreadChats} unread`}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="chat-header-actions">
+                    <button
+                      type="button"
+                      className="bag-close-btn"
+                      aria-label="Close chat"
+                      onClick={() => setIsChatDrawerOpen(false)}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+
+                {activeThreadsList.length === 0 ? (
+                  <div className="chat-messages-scroll">
+                    <div className="bag-empty" style={{ padding: '40px 20px' }}>
+                      <div className="bag-empty-icon">
+                        <Message2 color="#111111" size={40} />
+                      </div>
+                      <h3>No Conversations Yet</h3>
+                      <p>
+                        Click &quot;Chat&quot; on any sneaker listing to message the
+                        seller directly.
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="chat-list-body">
+                    <div className="chat-filter-pills" role="tablist">
+                      {[
+                        ['all', 'All'],
+                        ['unread', 'Unread']
+                      ].map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          role="tab"
+                          aria-selected={chatFilter === id}
+                          className={chatFilter === id ? 'active' : ''}
+                          onClick={() => setChatFilter(id)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="chat-conv-list">
+                      {chatListThreads.length === 0 ? (
+                        <div className="chat-list-empty">No conversations here yet.</div>
+                      ) : (
+                        chatListThreads.map((t) => {
+                          const last = threadLastMessage(t);
+                          const unread = threadUnreadCount(t);
+                          const name = threadOtherName(t);
+                          return (
+                            <div
+                              key={t.threadKey}
+                              className={`chat-conv-row ${unread > 0 ? 'unread' : ''}`}
+                            >
+                              <button
+                                type="button"
+                                className="chat-conv-main"
+                                onClick={() => openChatThread(t.threadKey)}
+                              >
+                                <span className="chat-avatar">
+                                  {getInitials(name)}
+                                  <i className="chat-avatar-dot" />
+                                </span>
+                                <span className="chat-conv-text">
+                                  <span className="chat-conv-top">
+                                    <strong>{name}</strong>
+                                    <small>{last?.time || ''}</small>
+                                  </span>
+                                  <span className="chat-conv-product">• {t.listingName}</span>
+                                  <span className="chat-conv-preview">
+                                    {last
+                                      ? `${last.senderEmail === myEmailLower ? 'You: ' : ''}${last.text}`
+                                      : 'No messages yet'}
+                                  </span>
+                                </span>
+                              </button>
+                              <div className="chat-conv-side">
+                                {unread > 0 && (
+                                  <span className="chat-unread-badge">
+                                    {unread > 9 ? '9+' : unread}
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  className="chat-thread-remove"
+                                  aria-label={`Remove chat with ${name}`}
+                                  title={`Remove chat with ${name}`}
+                                  onClick={() => deleteChatThread(t.threadKey)}
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
             <div className="chat-header">
               <div className="chat-seller-identity">
-                <img
-                  src={chatIllustration}
-                  alt=""
-                  className="chat-seller-illustration"
-                  width="48"
-                  height="48"
-                />
+                {activeThreadsList.length > 0 && (
+                  <button
+                    type="button"
+                    className="chat-back-btn"
+                    aria-label="Back to all chats"
+                    onClick={() => setChatView('list')}
+                  >
+                    ‹
+                  </button>
+                )}
+                <span className="chat-avatar chat-avatar-lg">
+                  {getInitials(chatCounterpartName)}
+                  <i className="chat-avatar-dot" />
+                </span>
 
                 <div>
                   <div className="chat-seller-name-row">
                     <h3>{chatCounterpartName}</h3>
-                    <span className="chat-online-dot" title="Live sync active" />
                   </div>
                   <div className="chat-seller-sub">
                     {chatCounterpartRoleLabel} • Live Direct Chat
@@ -6229,45 +6773,6 @@ export default function App() {
                 </button>
               </div>
             </div>
-
-            {activeThreadsList.length > 0 && (
-              <div className="chat-threads-bar">
-                {activeThreadsList.map((thread) => {
-                  const active = thread.threadKey === activeThreadKey;
-                  const counterpart =
-                    thread.sellerEmail === myEmailLower
-                      ? `${thread.buyerName} (Buyer)`
-                      : `${thread.sellerName} (Seller)`;
-                  return (
-                    <div
-                      key={thread.threadKey}
-                      className={`chat-thread-pill ${active ? 'active' : ''}`}
-                    >
-                      <button
-                        type="button"
-                        className="chat-thread-select"
-                        onClick={() => {
-                          setWaitingSellerProduct(null);
-                          setActiveThreadKey(thread.threadKey);
-                        }}
-                      >
-                        <span>{counterpart}</span>
-                        <small>• {thread.listingName}</small>
-                      </button>
-                      <button
-                        type="button"
-                        className="chat-thread-remove"
-                        aria-label={`Remove chat with ${counterpart}`}
-                        title={`Remove chat with ${counterpart}`}
-                        onClick={() => deleteChatThread(thread.threadKey)}
-                      >
-                        ✕
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
 
             {activeThreadProductObj && (
               <div className="chat-product-bar">
@@ -6377,6 +6882,12 @@ export default function App() {
                           </span>
                         </div>
                       ) : (
+                      <>
+                      {!isMine && (
+                        <span className="chat-avatar chat-avatar-sm">
+                          {getInitials(msg.senderName)}
+                        </span>
+                      )}
                       <div
                         className={`chat-bubble ${
                           isPurchaseMessage(msg.text) ? 'purchase' : ''
@@ -6428,6 +6939,7 @@ export default function App() {
                           {orderDecision?.time || msg.time}
                         </span>
                       </div>
+                      </>
                       )}
                     </div>
                   );
@@ -6564,6 +7076,8 @@ export default function App() {
                   {isSendingMessage ? '...' : 'Send'}
                 </button>
               </form>
+            )}
+              </>
             )}
           </aside>
         </div>
@@ -7966,6 +8480,12 @@ export default function App() {
           initialTab={ordersHubTab}
           userId={currentUser.id || ''}
           orderDecisions={buildOrderDecisions(chatThreads)}
+          chatOrders={buildSellerChatOrders(chatThreads, currentUser.email)}
+          onChatOrderDelivery={postOrderDelivery}
+          deliveryStates={buildOrderDeliveryStates(chatThreads)}
+          deliveryTimes={buildOrderDeliveryTimes(chatThreads)}
+          onOrderReceipt={postOrderReceipt}
+          onOrderCancelled={returnStockForCancelledOrder}
           onClose={() => setOrdersHubTab(null)}
         />
       )}

@@ -202,8 +202,14 @@ export default function CheckoutSheet({
             idempotencyKey: lineKeys[i],
             buyer: buyerInfo,
             seller: {
-              id: line.product.sellerId || DEFAULT_SELLER.id,
-              name: line.product.sellerName || DEFAULT_SELLER.name,
+              id:
+                line.product.sellerId ||
+                line.product.ownerId ||
+                DEFAULT_SELLER.id,
+              name:
+                line.product.sellerName ||
+                line.product.seller?.name ||
+                DEFAULT_SELLER.name,
             },
             listing: line.product,
             shoeSize: sizeLabel(line.option),
@@ -303,8 +309,9 @@ export default function CheckoutSheet({
         idempotencyKey,
         buyer: buyerInfo,
         seller: {
-          id: product.sellerId || DEFAULT_SELLER.id,
-          name: product.sellerName || DEFAULT_SELLER.name,
+          id: product.sellerId || product.ownerId || DEFAULT_SELLER.id,
+          name:
+            product.sellerName || product.seller?.name || DEFAULT_SELLER.name,
         },
         listing: product,
         shoeSize: sizeLabel(selectedSize),

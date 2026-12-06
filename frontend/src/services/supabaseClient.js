@@ -651,6 +651,23 @@ export async function purchaseListingStockInSupabase(items) {
   return true;
 }
 
+// A cancelled order gives its pairs back. The database function checks the order is
+// really cancelled and does it only once per order.
+export async function restoreListingStockInSupabase(orderId) {
+  if (!supabase || !orderId) return false;
+  const { data, error } = await supabase.rpc('restore_listing_stock_for_order', {
+    p_order_id: String(orderId)
+  });
+  if (error) {
+    const message = error.message || '';
+    if (/could not find the function|schema cache|does not exist/i.test(message)) {
+      throw new Error('RESTORE_STOCK_NOT_SET_UP');
+    }
+    throw new Error(message);
+  }
+  return Boolean(data);
+}
+
 export function subscribeToListings(onChange) {
   if (!supabase) return () => {};
 
@@ -895,12 +912,14 @@ export async function saveSiteFeedbackToSupabase({ name, email, rating, message 
     }
   ]);
   if (error) {
-    if (/site_feedback|schema cache|does not exist/i.test(error.message || '')) {
+    // Only say "not set up" when the table is really missing. Other problems
+    // (like a permission error) show their own message so they can be fixed.
+    if (/could not find the table|schema cache|does not exist/i.test(error.message || '')) {
       throw new Error(
         'Feedback is not set up in Supabase yet. Run supabase/migrations/202612080001_site_feedback.sql in the SQL Editor, then try again.'
       );
     }
-    throw new Error(error.message);
+    throw new Error(`Could not send feedback: ${error.message}`);
   }
 } 
 
