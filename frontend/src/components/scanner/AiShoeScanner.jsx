@@ -24,17 +24,55 @@ const ROBOFLOW_MODEL_ID = RAW_ROBOFLOW_MODEL.includes("/")
 
 const ROBOFLOW_CONFIDENCE_THRESHOLD = 85;
 
+// Photos are sent to the AI at this size: still sharp enough to read a tag,
+// but much faster to upload than a full phone photo.
+const SCAN_TIME_KEY = "solesyndicate_scan_ms";
+const DEFAULT_SCAN_MS = 15000;
+
+function readScanEstimateMs() {
+  try {
+    const v = Number(localStorage.getItem(SCAN_TIME_KEY));
+    return v >= 3000 && v <= 90000 ? v : DEFAULT_SCAN_MS;
+  } catch {
+    return DEFAULT_SCAN_MS;
+  }
+}
+
+const SCAN_MAX_SIDE = 1024;
+const SCAN_JPEG_QUALITY = 0.82;
+
+function shrinkDataUrl(dataUrl) {
+  return new Promise((resolve) => {
+    const img = new window.Image();
+    img.onload = () => {
+      const scale = Math.min(1, SCAN_MAX_SIDE / Math.max(img.width, img.height));
+      if (scale >= 1 && dataUrl.length < 400000) {
+        resolve(dataUrl); // already small
+        return;
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(canvas.toDataURL("image/jpeg", SCAN_JPEG_QUALITY));
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
 function fileToBase64(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
 
-    reader.onload = () => {
-      const base64 = reader.result.split(",")[1];
+    reader.onload = async () => {
+      const smaller = await shrinkDataUrl(reader.result);
+      const isJpeg = smaller !== reader.result;
 
       resolve({
-        base64,
-        mimeType: file.type || "image/jpeg",
-        previewUrl: reader.result,
+        base64: smaller.split(",")[1],
+        mimeType: isJpeg ? "image/jpeg" : file.type || "image/jpeg",
+        previewUrl: smaller,
       });
     };
 
@@ -203,8 +241,11 @@ async function callGeminiVisionWithFallback(parts) {
 
     let response;
     let data;
+    const abort = new AbortController();
+    const stuckTimer = setTimeout(() => abort.abort(), 25000);
     try {
       response = await fetch(endpoint, {
+        signal: abort.signal,
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -221,6 +262,8 @@ async function callGeminiVisionWithFallback(parts) {
     } catch (netErr) {
       if (!firstError) firstError = netErr;
       continue;
+    } finally {
+      clearTimeout(stuckTimer);
     }
 
     if (response.ok) {
@@ -366,9 +409,16 @@ function toBox(box, label, minSize) {
 async function analyzeShoeAndBarcodeFinal({
   shoeImage,
   barcodeImage,
-  roboflowResult,
+  roboflowPromise,
 }) {
-  const roboflowUsable = Boolean(roboflowResult?.detected);
+  // Roboflow keeps running in the background while Gemini starts below.
+  let roboflowResult = null;
+  let roboflowUsable = false;
+
+  if (!GEMINI_API_KEY) {
+    roboflowResult = await roboflowPromise;
+    roboflowUsable = Boolean(roboflowResult?.detected);
+  }
 
   if (!GEMINI_API_KEY && !roboflowUsable) {
     await new Promise((r) => setTimeout(r, 600));
@@ -443,13 +493,18 @@ Return ONLY valid JSON:
 
   let gemini = null;
   let geminiError = null;
-  if (GEMINI_API_KEY) {
-    try {
-      gemini = await callGeminiVisionWithFallback(parts);
-    } catch (err) {
-      geminiError = err;
-    }
-  }
+  const geminiTask = GEMINI_API_KEY
+    ? callGeminiVisionWithFallback(parts)
+        .then((r) => {
+          gemini = r;
+        })
+        .catch((err) => {
+          geminiError = err;
+        })
+    : Promise.resolve();
+  const [rfDone] = await Promise.all([roboflowPromise, geminiTask]);
+  roboflowResult = roboflowResult || rfDone;
+  roboflowUsable = Boolean(roboflowResult?.detected);
 
   // Nothing at all could analyze the photos.
   if (!gemini && !roboflowUsable) {
@@ -657,12 +712,22 @@ function UploadPhotoButtonIcon() {
 export default function AiShoeScanner() {
   const [isOpen, setIsOpen] = useState(false);
 
+  // Lets the homepage "Try the AI Scanner" button open this window.
+  useEffect(() => {
+    const open = () => setIsOpen(true);
+    window.addEventListener("open-ai-scanner", open);
+    return () => window.removeEventListener("open-ai-scanner", open);
+  }, []);
+
   // STEP 1 = SHOE, STEP 2 = BARCODE
   const [shoeImage, setShoeImage] = useState(null);
   const [barcodeImage, setBarcodeImage] = useState(null);
   const [activeSlot, setActiveSlot] = useState("shoe"); // "shoe" | "barcode"
 
   const [scanning, setScanning] = useState(false);
+  // Time indicator: how long this scan has been running (ms) and the usual time.
+  const [scanElapsedMs, setScanElapsedMs] = useState(0);
+  const [scanEstimateMs, setScanEstimateMs] = useState(DEFAULT_SCAN_MS);
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
 
@@ -675,6 +740,8 @@ export default function AiShoeScanner() {
 
   // REFERENCES
   const fileInputRef = useRef(null);
+  // True only when a click began on the dark backdrop itself (not inside the scanner).
+  const backdropPressRef = useRef(false);
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const liveDetectInFlightRef = useRef(false);
@@ -810,6 +877,32 @@ export default function AiShoeScanner() {
     }
   };
 
+  // Tick while a scan runs, and remember how long it took for the next estimate.
+  useEffect(() => {
+    if (!scanning) return undefined;
+    const startedAt = Date.now();
+    const estimate = readScanEstimateMs();
+    setScanEstimateMs(estimate);
+    setScanElapsedMs(0);
+    const timer = setInterval(
+      () => setScanElapsedMs(Date.now() - startedAt),
+      200
+    );
+    return () => {
+      clearInterval(timer);
+      const took = Date.now() - startedAt;
+      if (took >= 2000) {
+        try {
+          // Blend with the previous time so one odd scan doesn't swing it.
+          const next = Math.round(estimate * 0.5 + took * 0.5);
+          localStorage.setItem(SCAN_TIME_KEY, String(next));
+        } catch {
+          /* estimate just stays as it was */
+        }
+      }
+    };
+  }, [scanning]);
+
   const switchCamera = () => {
     const newMode = facingMode === "environment" ? "user" : "environment";
     startCamera(newMode, activeSlot);
@@ -827,12 +920,12 @@ export default function AiShoeScanner() {
     setResult(null);
 
     try {
-      const roboflowResult = await detectWithRoboflow(imgShoe.base64, "shoe");
-      if (!isCurrent()) return;
+      // Both checks start together instead of one after the other.
+      const roboflowPromise = detectWithRoboflow(imgShoe.base64, "shoe");
       const report = await analyzeShoeAndBarcodeFinal({
         shoeImage: imgShoe,
         barcodeImage: imgBarcode,
-        roboflowResult,
+        roboflowPromise,
       });
 
       if (isCurrent()) setResult(report);
@@ -861,7 +954,7 @@ export default function AiShoeScanner() {
 
     const captureScale = Math.min(
       1,
-      1280 / Math.max(video.videoWidth, video.videoHeight)
+      SCAN_MAX_SIDE / Math.max(video.videoWidth, video.videoHeight)
     );
     canvas.width = Math.round(video.videoWidth * captureScale);
     canvas.height = Math.round(video.videoHeight * captureScale);
@@ -869,7 +962,7 @@ export default function AiShoeScanner() {
     const context = canvas.getContext("2d");
     context.drawImage(video, 0, 0, canvas.width, canvas.height);
 
-    const previewUrl = canvas.toDataURL("image/jpeg", 0.9);
+    const previewUrl = canvas.toDataURL("image/jpeg", SCAN_JPEG_QUALITY);
     const base64 = previewUrl.split(",")[1];
     const captured = { base64, mimeType: "image/jpeg", previewUrl };
 
@@ -957,7 +1050,18 @@ export default function AiShoeScanner() {
       </button>
 
       {isOpen && (
-        <div className="ss-scan-backdrop" onClick={closeScanner}>
+        <div
+          className="ss-scan-backdrop"
+          onMouseDown={(e) => {
+            backdropPressRef.current = e.target === e.currentTarget;
+          }}
+          onClick={(e) => {
+            // Dragging and letting go outside the scanner must not close it.
+            const startedOnBackdrop = backdropPressRef.current;
+            backdropPressRef.current = false;
+            if (e.target === e.currentTarget && startedOnBackdrop) closeScanner();
+          }}
+        >
           <div
             className="ss-scan-modal"
             onClick={(e) => e.stopPropagation()}
@@ -1332,6 +1436,41 @@ export default function AiShoeScanner() {
                   : "Re-Scan Shoe's & Barcode"}
               </button>
             )}
+
+            {scanning && (() => {
+              const elapsedSec = Math.floor(scanElapsedMs / 1000);
+              const leftSec = Math.max(
+                1,
+                Math.ceil((scanEstimateMs - scanElapsedMs) / 1000)
+              );
+              const slow = scanElapsedMs > scanEstimateMs;
+              // Fills quickly at first, then slows so it never claims to be done early.
+              const pct = Math.min(
+                95,
+                Math.round(100 * (1 - Math.exp((-1.6 * scanElapsedMs) / scanEstimateMs)))
+              );
+              return (
+                <div className="ss-scan-progress" role="status" aria-live="polite">
+                  <div className="ss-scan-progress-track">
+                    <div
+                      className="ss-scan-progress-fill"
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                  <div className="ss-scan-progress-row">
+                    <span>
+                      {slow
+                        ? "Taking a little longer than usual…"
+                        : `About ${leftSec}s left`}
+                    </span>
+                    <span>
+                      {Math.floor(elapsedSec / 60)}:
+                      {String(elapsedSec % 60).padStart(2, "0")} elapsed
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
 
             {shoeImage && barcodeImage && result && (
               <div className="ss-scan-result">

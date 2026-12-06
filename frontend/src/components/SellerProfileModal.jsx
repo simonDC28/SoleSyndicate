@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { backdropClose } from './backdropClose';
 import { Message2 } from 'pulsoicon-react';
 import LocationPin from './LocationPin';
 import { getSellerRatingSummary, formatPeso } from '../data/storeData';
@@ -77,7 +78,7 @@ export default function SellerProfileModal({
   return (
     <div
       className="qv-backdrop"
-      onClick={onClose}
+      {...backdropClose(onClose)}
       role="dialog"
       aria-modal="true"
       aria-label={`${seller.name} seller profile`}
