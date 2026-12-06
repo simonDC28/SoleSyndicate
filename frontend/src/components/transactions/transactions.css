@@ -299,6 +299,21 @@
   border-radius: 8px; padding: 9px 14px; font-weight: 600; cursor: pointer;
 }
 
+.tx-remove-btn {
+  margin-left: auto;
+  align-self: flex-start;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tx-remove-btn:hover { background: #fee2e2; }
+.tx-remove-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .tx-error-inline { color: #b91c1c; font-size: 0.8rem; margin: 8px 0 0; }
 .tx-error-banner {
   flex: 0 0 auto;
@@ -435,11 +450,34 @@
   flex: 0 0 auto;
   gap: 6px;
   overflow-x: auto;
-  padding-bottom: 4px;
+  /* top/right room so the number badges are not clipped */
+  padding: 9px 9px 4px 0;
 }
 .tx-tabs button {
+  position: relative;
   background: var(--tx-bg); border: 1px solid var(--tx-border); color: var(--tx-muted);
   padding: 6px 12px; border-radius: 999px; font-size: 0.8rem; cursor: pointer; white-space: nowrap;
+}
+/* Round black number badge on the tab's top-right corner */
+.tx-tab-badge {
+  position: absolute;
+  top: -7px;
+  right: -5px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: #111;
+  color: #fff;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1;
+  border: 2px solid #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
 }
 .tx-tabs button.active { background: var(--tx-accent); color: var(--tx-text); border-color: #eab308; font-weight: 700; }
 

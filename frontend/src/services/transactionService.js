@@ -59,6 +59,64 @@ export async function previewCheckout({ unitPrice, quantity, voucherCode, shippi
   return data;
 }
 
+// ---- Local copy of orders this browser placed ----
+// If the server's order list ever comes back empty (for example a database
+// permission rule), the Orders Hub can still show the orders placed here.
+const ORDER_CACHE_KEY = 'solesyndicate_placed_orders_v1';
+
+function readOrderCache() {
+  try {
+    const list = JSON.parse(localStorage.getItem(ORDER_CACHE_KEY) || '[]');
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeOrderCache(list) {
+  try {
+    localStorage.setItem(ORDER_CACHE_KEY, JSON.stringify(list.slice(0, 60)));
+  } catch {
+    /* storage full or blocked: the server copy still exists */
+  }
+}
+
+export function cachePlacedOrder(order, ownerId) {
+  if (!order || !order.id) return;
+  const list = readOrderCache().filter((e) => e.order?.id !== order.id);
+  writeOrderCache([{ owner: String(ownerId || ''), order }, ...list]);
+}
+
+function refreshCachedOrder(order) {
+  if (!order || !order.id || !order.order_number) return;
+  writeOrderCache(
+    readOrderCache().map((e) =>
+      e.order?.id === order.id ? { ...e, order: { ...e.order, ...order } } : e
+    )
+  );
+}
+
+export function readCachedOrders(ownerIds) {
+  const owners = new Set([].concat(ownerIds).filter(Boolean).map(String));
+  return readOrderCache()
+    .filter((e) => owners.has(e.owner))
+    .map((e) => e.order);
+}
+
+// Copies the listing's real stock for this size into the order system's own
+// stock count, so "9 in stock" on the page is also 9 when ordering.
+// Never blocks an order: if it fails, the order simply goes ahead as before.
+export async function syncListingInventory(listingId, shoeSize) {
+  try {
+    await supabase.rpc('sync_listing_inventory', {
+      p_listing_id: String(listingId),
+      p_shoe_size: shoeSize,
+    });
+  } catch (err) {
+    console.warn('Could not sync stock:', err);
+  }
+}
+
 export async function placeOrder({
   idempotencyKey,
   buyer = DEFAULT_BUYER,
@@ -93,6 +151,7 @@ export async function placeOrder({
     p_voucher_code: voucherCode || null,
   });
   if (error) throw error;
+  cachePlacedOrder(data, buyer.id);
   return data;
 }
 
@@ -102,6 +161,7 @@ export async function confirmPayment(orderId, outcome) {
     p_outcome: outcome, // 'SUCCESS' | 'FAILED'
   });
   if (error) throw error;
+  refreshCachedOrder(data);
   return data;
 }
 
@@ -114,15 +174,18 @@ export async function transitionOrder({ orderId, nextStatus, actorRole, note, co
     p_courier: courier || 'J&T Express',
   });
   if (error) throw error;
+  refreshCachedOrder(data);
   return data;
 }
 
 export async function fetchOrders({ role = 'BUYER', userId }) {
   const col = role === 'SELLER' ? 'seller_id' : 'buyer_id';
+  // userId can be one id or several (the account's own id plus older test ids).
+  const ids = [...new Set([].concat(userId).filter(Boolean).map(String))];
   const { data, error } = await supabase
     .from('orders')
     .select('*, order_status_logs(*)')
-    .eq(col, userId)
+    .in(col, ids)
     .order('created_at', { ascending: false });
 
   if (error) throw error;

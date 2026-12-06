@@ -1,20 +1,69 @@
 import { useEffect, useState } from 'react';
+import { backdropClose } from '../backdropClose';
 import {
   DEFAULT_BUYER,
   DEFAULT_SELLER,
-  SHOE_SIZES,
   confirmPayment,
   formatPHP,
   getActiveVouchers,
-  getListingStock,
   placeOrder,
   previewCheckout,
+  syncListingInventory,
 } from '../../services/transactionService';
 import './transactions.css';
 
-export default function CheckoutSheet({ product, onClose, onOrderComplete }) {
-  const [stockMap, setStockMap] = useState({});
-  const [selectedSize, setSelectedSize] = useState('US 9');
+export default function CheckoutSheet({
+  product,
+  profile,
+  sizes = [],
+  cartItems = null,
+  getStock,
+  renderAddressPicker,
+  formatAddress,
+  onOrderPlaced,
+  onClose,
+  onOrderComplete,
+  onRemoveItem,
+}) {
+  // Sizes and stock come from the listing itself (same numbers as the product page).
+  const sizeList = sizes.length > 0 ? sizes : [''];
+  const stockOfLine = (prod, option) => {
+    const n = Number(getStock ? getStock(prod, option) : 0);
+    return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0;
+  };
+  const stockFor = (option) => stockOfLine(product, option);
+
+  // Items the server turned down because they are out of stock.
+  const [soldOutKeys, setSoldOutKeys] = useState(() => new Set());
+
+  // Orders belong to the logged-in account (falls back to the demo buyer).
+  const buyerInfo = {
+    ...DEFAULT_BUYER,
+    id: profile?.id || DEFAULT_BUYER.id,
+    name: profile?.name || DEFAULT_BUYER.name,
+  };
+
+  // Bag mode: every item in the bag is checked out together.
+  const isCart = Array.isArray(cartItems) && cartItems.length > 0;
+  const cartLines = isCart
+    ? cartItems.map((it) => ({
+        product: it,
+        option: it.selectedOption || '',
+        qty: Number(it.qty) || 1,
+      }))
+    : [];
+  const cartSubtotal = cartLines.reduce(
+    (sum, l) => sum + Number(l.product.price || 0) * l.qty,
+    0
+  );
+  const cartShort = cartLines.find(
+    (l) =>
+      stockOfLine(l.product, l.option) < l.qty ||
+      soldOutKeys.has(l.product.cartKey)
+  );
+  const [selectedSize, setSelectedSize] = useState(
+    () => sizeList.find((o) => stockFor(o) > 0) ?? sizeList[0]
+  );
   const [quantity, setQuantity] = useState(1);
   const [shippingMethod, setShippingMethod] = useState('STANDARD');
   const [paymentMethod, setPaymentMethod] = useState('COD');
@@ -22,32 +71,64 @@ export default function CheckoutSheet({ product, onClose, onOrderComplete }) {
   const [voucherCode, setVoucherCode] = useState('');
   const [appliedVoucher, setAppliedVoucher] = useState('');
   const [preview, setPreview] = useState(null);
+  // Delivery details come from the logged-in user's profile.
   const [address, setAddress] = useState({
-    recipient: DEFAULT_BUYER.name,
-    phone: DEFAULT_BUYER.phone,
-    fullAddress: DEFAULT_BUYER.address,
+    recipient: profile?.name || '',
+    phone: profile?.phone || '',
+    fullAddress: profile?.address || '',
   });
   const [editingAddress, setEditingAddress] = useState(false);
+  // Address is chosen with the same tap-to-choose picker used at sign-up.
+  const [addrObj, setAddrObj] = useState(
+    profile?.addressObj || { country: '', region: '', province: '', city: '', barangay: '' }
+  );
+  const [street, setStreet] = useState('');
+  const [postalCode, setPostalCode] = useState(profile?.addressObj?.postalCode || '');
+  const rebuildAddress = (obj, st, pc) => {
+    const text = formatAddress ? formatAddress({ ...obj, street: st, postalCode: pc }) : '';
+    if (text) setAddress((prev) => ({ ...prev, fullAddress: text }));
+  };
+
+  // If the profile address/name changes, follow it.
+  useEffect(() => {
+    setAddress((prev) => ({
+      ...prev,
+      recipient: profile?.name || prev.recipient,
+      phone: profile?.phone || prev.phone,
+      fullAddress: profile?.address || prev.fullAddress,
+    }));
+  }, [profile?.name, profile?.phone, profile?.address]);
   const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
+  const [lineKeys, setLineKeys] = useState(() =>
+    (cartItems || []).map(() => crypto.randomUUID())
+  );
+  // Removing an item from the bag changes the order, so use fresh keys.
+  const cartLineCount = (cartItems || []).length;
+  useEffect(() => {
+    setLineKeys(Array.from({ length: cartLineCount }, () => crypto.randomUUID()));
+    setIdempotencyKey(crypto.randomUUID());
+  }, [cartLineCount]);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [pendingPaymentOrder, setPendingPaymentOrder] = useState(null);
   const [orderConfirmation, setOrderConfirmation] = useState(null);
 
   const unitPrice = Number(product?.price || 0);
-  const availableStock = stockMap[selectedSize] ?? 0;
+  const availableStock = stockFor(selectedSize);
+  const sizeLabel = (o) => o || 'One size';
 
-  // Load live DB stock + vouchers
+  // Never let the quantity go above what is left.
+  useEffect(() => {
+    setQuantity((q) => Math.max(1, Math.min(q, availableStock || 1)));
+  }, [availableStock]);
+
+  // Load vouchers
   useEffect(() => {
     if (!product) return;
     let active = true;
-    Promise.all([getListingStock(product.id), getActiveVouchers()])
-      .then(([stock, vList]) => {
-        if (!active) return;
-        setStockMap(stock);
-        setVouchers(vList);
-        const firstInStock = SHOE_SIZES.find((s) => (stock[s] ?? 0) > 0);
-        if (firstInStock) setSelectedSize(firstInStock);
+    getActiveVouchers()
+      .then((vList) => {
+        if (active) setVouchers(vList);
       })
       .catch((err) => setErrorMsg(err.message));
     return () => { active = false; };
@@ -58,8 +139,8 @@ export default function CheckoutSheet({ product, onClose, onOrderComplete }) {
     if (!product) return;
     let active = true;
     previewCheckout({
-      unitPrice,
-      quantity,
+      unitPrice: isCart ? cartSubtotal : unitPrice,
+      quantity: isCart ? 1 : quantity,
       voucherCode: appliedVoucher,
       shippingMethod,
     })
@@ -70,7 +151,7 @@ export default function CheckoutSheet({ product, onClose, onOrderComplete }) {
         if (active) setErrorMsg(err.message);
       });
     return () => { active = false; };
-  }, [product, unitPrice, quantity, appliedVoucher, shippingMethod]);
+  }, [product, unitPrice, quantity, appliedVoucher, shippingMethod, isCart, cartSubtotal]);
 
   if (!product) return null;
 
@@ -86,29 +167,160 @@ export default function CheckoutSheet({ product, onClose, onOrderComplete }) {
     setVoucherCode(clean);
     setAppliedVoucher(clean);
     setIdempotencyKey(crypto.randomUUID());
+    setLineKeys(cartLines.map(() => crypto.randomUUID()));
   };
 
   const handlePlaceOrder = async () => {
-    if (submitting || availableStock < quantity) return;
+    if (submitting) return;
+    if (isCart ? cartShort : availableStock < quantity) return;
+    if (!address.fullAddress.trim()) {
+      setEditingAddress(true);
+      setErrorMsg('Please add a delivery address (you can set it in your profile).');
+      return;
+    }
     setSubmitting(true);
     setErrorMsg('');
 
+    const shippingAddress = {
+      recipient: address.recipient,
+      phone: address.phone,
+      fullAddress: address.fullAddress,
+    };
+
+    if (isCart) {
+      const placed = [];
+      const soldOut = [];
+      let failedLine = null;
+      try {
+        for (let i = 0; i < cartLines.length; i += 1) {
+          const line = cartLines[i];
+          failedLine = line;
+          let order;
+          try {
+            await syncListingInventory(line.product.id, sizeLabel(line.option));
+            order = await placeOrder({
+            idempotencyKey: lineKeys[i],
+            buyer: buyerInfo,
+            seller: {
+              id: line.product.sellerId || DEFAULT_SELLER.id,
+              name: line.product.sellerName || DEFAULT_SELLER.name,
+            },
+            listing: line.product,
+            shoeSize: sizeLabel(line.option),
+            quantity: line.qty,
+            shippingAddress,
+            shippingMethod,
+            paymentMethod,
+            // The voucher is used once, on the first order.
+            voucherCode: i === 0 ? preview?.voucher_code || null : null,
+            });
+          } catch (lineErr) {
+            // One sold-out pair must not stop the rest of the bag.
+            if (/INSUFFICIENT_STOCK|not enough stock/i.test(String(lineErr?.message))) {
+              soldOut.push(line);
+              continue;
+            }
+            throw lineErr;
+          }
+          placed.push({ order, line });
+        }
+        failedLine = null;
+        if (soldOut.length > 0) {
+          setSoldOutKeys((prev) => {
+            const next = new Set(prev);
+            soldOut.forEach((l) => next.add(l.product.cartKey));
+            return next;
+          });
+          const names = soldOut
+            .map((l) => `"${l.product.name}"${l.option ? ` (size ${l.option})` : ''}`)
+            .join(', ');
+          setErrorMsg(
+            `${names} ${soldOut.length > 1 ? 'are' : 'is'} sold out. ` +
+              (placed.length > 0
+                ? `Your other ${placed.length === 1 ? 'item was' : `${placed.length} items were`} ordered. `
+                : '') +
+              'Tap Remove on the sold-out item to continue.'
+          );
+        }
+      } catch (err) {
+        const raw = String(err?.message || 'Something went wrong.');
+        const label = failedLine
+          ? `"${failedLine.product.name}"${failedLine.option ? ` (size ${failedLine.option})` : ''}`
+          : 'An item';
+        const reason = /INSUFFICIENT_STOCK|not enough stock/i.test(raw)
+          ? `${label} just ran out of stock. Tap Remove on it to continue with the rest.`
+          : raw;
+        setErrorMsg(
+          placed.length > 0
+            ? `${placed.length} of ${cartLines.length} items ordered successfully. ${reason}`
+            : reason
+        );
+      }
+
+      if (placed.length > 0) {
+        try {
+          await onOrderPlaced?.(
+            placed.map((x) => x.order),
+            {
+              items: placed.map((x) => x.line.product),
+              partial: placed.length < cartLines.length,
+            }
+          );
+        } catch (stockErr) {
+          console.warn('Could not update stock after order:', stockErr);
+        }
+        if (placed.length === cartLines.length) {
+          const first = placed[0].order;
+          const summary = {
+            ...first,
+            order_number:
+              placed.length > 1
+                ? `${first.order_number} +${placed.length - 1} more`
+                : first.order_number,
+            grand_total: placed.reduce((sum, x) => sum + Number(x.order.grand_total || 0), 0),
+            quantity: placed.reduce((sum, x) => sum + x.line.qty, 0),
+            shoe_size: placed.length > 1 ? 'Various' : first.shoe_size,
+            item_snapshot: {
+              title:
+                placed.length > 1
+                  ? `${placed.length} items from your bag`
+                  : first.item_snapshot?.title,
+              image: placed[0].line.product.image,
+            },
+          };
+          const unpaid = placed.find((x) => x.order.status === 'UNPAID');
+          if (unpaid) setPendingPaymentOrder(unpaid.order);
+          else setOrderConfirmation({ order: summary, type: 'placed' });
+        }
+      }
+      setSubmitting(false);
+      return;
+    }
+
     try {
+      await syncListingInventory(product.id, sizeLabel(selectedSize));
       const order = await placeOrder({
         idempotencyKey,
-        buyer: DEFAULT_BUYER,
+        buyer: buyerInfo,
         seller: {
           id: product.sellerId || DEFAULT_SELLER.id,
           name: product.sellerName || DEFAULT_SELLER.name,
         },
         listing: product,
-        shoeSize: selectedSize,
+        shoeSize: sizeLabel(selectedSize),
         quantity,
-        shippingAddress: address,
+        shippingAddress,
         shippingMethod,
         paymentMethod,
         voucherCode: preview?.voucher_code || null,
       });
+
+      // Take the pairs out of the listing's stock.
+      try {
+        await onOrderPlaced?.(order, { option: selectedSize, qty: quantity });
+      } catch (stockErr) {
+        console.warn('Could not update stock after order:', stockErr);
+      }
 
       if (order.status === 'UNPAID') {
         setPendingPaymentOrder(order);
@@ -117,8 +329,6 @@ export default function CheckoutSheet({ product, onClose, onOrderComplete }) {
       }
     } catch (err) {
       setErrorMsg(err.message);
-      // Refresh live stock in case another buyer grabbed the last pair
-      getListingStock(product.id).then(setStockMap).catch(() => {});
       setIdempotencyKey(crypto.randomUUID());
     } finally {
       setSubmitting(false);
@@ -144,7 +354,7 @@ export default function CheckoutSheet({ product, onClose, onOrderComplete }) {
   };
 
   return (
-    <div className="tx-overlay" onClick={onClose}>
+    <div className="tx-overlay" {...backdropClose(onClose)}>
       <div className="tx-sheet" onClick={(e) => e.stopPropagation()}>
         <div className="tx-header">
           <div>
@@ -193,7 +403,7 @@ export default function CheckoutSheet({ product, onClose, onOrderComplete }) {
                   {orderConfirmation.order.item_snapshot?.title || product.name || product.title}
                 </strong>
                 <span>
-                  Size: {orderConfirmation.order.shoe_size || selectedSize}
+                  Size: {orderConfirmation.order.shoe_size || sizeLabel(selectedSize)}
                   {' · '}
                   Qty: {orderConfirmation.order.quantity || quantity}
                 </span>
@@ -234,19 +444,53 @@ export default function CheckoutSheet({ product, onClose, onOrderComplete }) {
                 />
                 <input
                   value={address.phone}
-                  onChange={(e) => setAddress({ ...address, phone: e.target.value })}
+                  type="tel"
+                  inputMode="tel"
+                  onChange={(e) =>
+                    setAddress({ ...address, phone: e.target.value.replace(/[^\d+\s()-]/g, '') })
+                  }
                   placeholder="Mobile number"
                 />
-                <input
-                  value={address.fullAddress}
-                  onChange={(e) => setAddress({ ...address, fullAddress: e.target.value })}
-                  placeholder="Street, Barangay, City"
-                />
+                {renderAddressPicker ? (
+                  <>
+                    {renderAddressPicker(addrObj, (next) => {
+                      setAddrObj(next);
+                      rebuildAddress(next, street, postalCode);
+                    })}
+                    <input
+                      value={street}
+                      onChange={(e) => {
+                        setStreet(e.target.value);
+                        rebuildAddress(addrObj, e.target.value, postalCode);
+                      }}
+                      placeholder="House no. / Street (optional)"
+                    />
+                    <input
+                      value={postalCode}
+                      inputMode="numeric"
+                      maxLength={10}
+                      onChange={(e) => {
+                        const v = e.target.value.replace(/[^A-Za-z0-9 -]/g, '');
+                        setPostalCode(v);
+                        rebuildAddress(addrObj, street, v);
+                      }}
+                      placeholder="Postal code"
+                    />
+                  </>
+                ) : (
+                  <input
+                    value={address.fullAddress}
+                    onChange={(e) => setAddress({ ...address, fullAddress: e.target.value })}
+                    placeholder="Street, Barangay, City"
+                  />
+                )}
               </div>
             ) : (
               <div className="tx-address-display">
-                <strong>{address.recipient}</strong> · {address.phone}
-                <p>{address.fullAddress}</p>
+                <strong>{address.recipient || 'Add recipient name'}</strong>
+                {' · '}
+                {address.phone || 'Add mobile number'}
+                <p>{address.fullAddress || 'No address yet. Tap Edit or set it in your profile.'}</p>
               </div>
             )}
           </section>
@@ -254,24 +498,76 @@ export default function CheckoutSheet({ product, onClose, onOrderComplete }) {
           {/* 2. Product + Live Stock Size Picker */}
           <section className="tx-card">
             <div className="tx-seller-line">
-              <span>Store: <strong>{product.sellerName || DEFAULT_SELLER.name}</strong></span>
+              <span>
+                {isCart ? (
+                  <strong>Your bag ({cartLines.length} {cartLines.length === 1 ? 'item' : 'items'})</strong>
+                ) : (
+                  <>Store: <strong>{product.sellerName || DEFAULT_SELLER.name}</strong></>
+                )}
+              </span>
               <span className="tx-verified">Verified Authenticity</span>
             </div>
 
+            {isCart ? (
+              cartLines.map((line, i) => {
+                const left = stockOfLine(line.product, line.option);
+                return (
+                  <div className="tx-product-row" key={line.product.cartKey || i}>
+                    {line.product.image && (
+                      <img src={line.product.image} alt={line.product.name} className="tx-thumb" />
+                    )}
+                    <div className="tx-product-info">
+                      <h3>{line.product.name}</h3>
+                      <div className="tx-stock-note">
+                        {line.option ? `Size ${line.option} · ` : ''}
+                        Qty {line.qty} × {formatPHP(Number(line.product.price || 0))}
+                      </div>
+                      <div className="tx-price-main">
+                        {formatPHP(Number(line.product.price || 0) * line.qty)}
+                      </div>
+                      {soldOutKeys.has(line.product.cartKey) && left >= line.qty && (
+                        <div className="tx-error-inline">
+                          Sold out. Remove it to continue.
+                        </div>
+                      )}
+                      {left < line.qty && (
+                        <div className="tx-error-inline">
+                          {left <= 0 ? 'Sold out' : `Only ${left} left`}. Lower the quantity in your bag.
+                        </div>
+                      )}
+                    </div>
+                    {onRemoveItem && (
+                      <button
+                        type="button"
+                        className="tx-remove-btn"
+                        disabled={submitting}
+                        onClick={() => onRemoveItem(line.product.cartKey)}
+                        aria-label={`Remove ${line.product.name} from bag`}
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            ) : (
+              <>
             <div className="tx-product-row">
               {product.image && <img src={product.image} alt={product.name} className="tx-thumb" />}
               <div className="tx-product-info">
                 <h3>{product.name || product.title}</h3>
                 <div className="tx-price-main">{formatPHP(unitPrice)}</div>
                 <div className="tx-stock-note">
-                  {availableStock > 0 ? `${availableStock} pair(s) available in ${selectedSize}` : `Out of stock in ${selectedSize}`}
+                  {availableStock > 0
+                    ? `${availableStock} pair(s) available${selectedSize ? ` in ${selectedSize}` : ''}`
+                    : `Out of stock${selectedSize ? ` in ${selectedSize}` : ''}`}
                 </div>
               </div>
             </div>
 
             <div className="tx-size-grid">
-              {SHOE_SIZES.map((size) => {
-                const qtyLeft = stockMap[size] ?? 0;
+              {sizeList.map((size) => {
+                const qtyLeft = stockFor(size);
                 return (
                   <button
                     key={size}
@@ -280,7 +576,7 @@ export default function CheckoutSheet({ product, onClose, onOrderComplete }) {
                     className={`tx-pill ${selectedSize === size ? 'active' : ''}`}
                     onClick={() => handleSizeChange(size)}
                   >
-                    <span>{size}</span>
+                    <span>{sizeLabel(size)}</span>
                     <small>{qtyLeft === 0 ? 'Sold out' : `${qtyLeft} left`}</small>
                   </button>
                 );
@@ -303,6 +599,8 @@ export default function CheckoutSheet({ product, onClose, onOrderComplete }) {
                 >+</button>
               </div>
             </div>
+              </>
+            )}
           </section>
 
           {/* 3. Shipping Options */}
@@ -404,14 +702,18 @@ export default function CheckoutSheet({ product, onClose, onOrderComplete }) {
             {Number(preview?.voucher_discount) > 0 && (
               <div className="tx-saved-pill">Saved {formatPHP(preview.voucher_discount)}</div>
             )}
-            <div className="tx-footer-total">{formatPHP(preview?.grand_total ?? unitPrice)}</div>
+            <div className="tx-footer-total">{formatPHP(preview?.grand_total ?? (isCart ? cartSubtotal : unitPrice))}</div>
           </div>
           <button
             className="tx-cta"
-            disabled={submitting || availableStock < quantity}
+            disabled={submitting || (isCart ? Boolean(cartShort) : availableStock < quantity)}
             onClick={handlePlaceOrder}
           >
-            {submitting ? 'Processing...' : availableStock === 0 ? 'Sold Out' : 'Place Order'}
+            {submitting
+              ? 'Processing...'
+              : !isCart && availableStock === 0
+                ? 'Sold Out'
+                : 'Place Order'}
           </button>
         </div>
 

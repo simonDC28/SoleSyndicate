@@ -1,6 +1,7 @@
 import CheckoutSheet from './components/transactions/CheckoutSheet';
+import { backdropClose } from './components/backdropClose';
 import OrdersHubModal from './components/transactions/OrdersHubModal';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   CircleUserRound,
@@ -13,6 +14,7 @@ import {
 } from 'pulsoicon-react';
 import './styles/App.css';
 import chatIllustration from './assets/chat.gif';
+import runningShoesIcon from './assets/running-shoes.png';
 import Portale from './portale/Portale';
 import AiShoeScanner from './components/scanner/AiShoeScanner';
 import LocationPin from './components/LocationPin';
@@ -70,6 +72,11 @@ import {
   signInWithSupabase,
   ensureSupabaseSession,
   signInToSupabaseWithGoogleIdToken,
+  fetchSiteFeedbackFromSupabase,
+  saveSiteFeedbackToSupabase,
+  fetchSellerReviewsFromSupabase,
+  saveSellerReviewToSupabase,
+  deleteSellerReviewFromSupabase,
   getSupabaseSessionUser,
   signOutOfSupabase,
   signUpWithSupabase
@@ -462,6 +469,125 @@ function addSizeEntry(entries, labelText, stockText) {
   return { entries: next, error: '' };
 }
 
+// The automatic "<buyer> purchased <shoe>" message that checkout drops into a chat.
+function isPurchaseMessage(text) {
+  return String(text || '').trimStart().startsWith('🛍');
+}
+
+// Accept / cancel answers to a purchase message are chat messages that start
+// with one of these. Each message names its order number (SS-261206-19F5AD),
+// which is how Orders Hub knows which order was accepted or cancelled.
+const ORDER_ACCEPTED_PREFIX = '✅ Order accepted';
+const ORDER_CANCELLED_PREFIX = '❌ Order cancelled';
+const ORDER_NUMBER_RE = /\bSS-\d{6}-[A-Z0-9]+\b/;
+function extractOrderNumber(text) {
+  const match = String(text || '').match(ORDER_NUMBER_RE);
+  return match ? match[0] : '';
+}
+function getOrderDecision(messages, purchaseIndex, orderNo = '') {
+  for (let i = purchaseIndex + 1; i < messages.length; i += 1) {
+    const text = String(messages[i].text || '').trimStart();
+    const isAccept = text.startsWith(ORDER_ACCEPTED_PREFIX);
+    const isCancel = text.startsWith(ORDER_CANCELLED_PREFIX);
+    if (orderNo) {
+      // Match by order number, wherever the answer sits in the chat.
+      if ((isAccept || isCancel) && extractOrderNumber(text) === orderNo) {
+        return {
+          type: isAccept ? 'accepted' : 'cancelled',
+          by: messages[i].senderName
+        };
+      }
+    } else {
+      // Older purchase messages without an order number: next answer wins.
+      if (isPurchaseMessage(text)) return null;
+      if (isAccept) return { type: 'accepted', by: messages[i].senderName };
+      if (isCancel) return { type: 'cancelled', by: messages[i].senderName };
+    }
+  }
+  return null;
+}
+// Pair every accept / cancel answer in a chat with the purchase message it
+// belongs to, so the purchase bubble can turn into its final state in place.
+// Returns { decisions: { [purchaseIndex]: { type, by, time } }, hidden: Set }
+// where `hidden` holds the answer messages that are now shown inside the
+// purchase bubble (so they are not drawn a second time).
+function resolveOrderDecisions(messages) {
+  const decisions = {};
+  const hidden = new Set();
+  const list = messages || [];
+  list.forEach((msg, i) => {
+    const text = String(msg.text || '').trimStart();
+    const isAccept = text.startsWith(ORDER_ACCEPTED_PREFIX);
+    const isCancel = text.startsWith(ORDER_CANCELLED_PREFIX);
+    if (!isAccept && !isCancel) return;
+    const no = extractOrderNumber(text);
+    let target = -1;
+    if (no) {
+      // Match by order number, wherever the purchase sits in the chat.
+      for (let j = 0; j < list.length; j += 1) {
+        const t = String(list[j].text || '').trimStart();
+        if (isPurchaseMessage(t) && extractOrderNumber(t) === no) {
+          target = j;
+          break;
+        }
+      }
+    } else {
+      // Older answers without an order number: the closest earlier purchase
+      // that is still waiting for an answer.
+      for (let j = i - 1; j >= 0; j -= 1) {
+        const t = String(list[j].text || '').trimStart();
+        if (isPurchaseMessage(t) && !decisions[j]) {
+          target = j;
+          break;
+        }
+      }
+    }
+    if (target < 0) return;
+    // The first answer decides; later duplicates are just hidden.
+    if (!decisions[target]) {
+      decisions[target] = {
+        type: isAccept ? 'accepted' : 'cancelled',
+        by: msg.senderName,
+        time: msg.time
+      };
+    }
+    hidden.add(i);
+  });
+  return { decisions, hidden };
+}
+// order number -> 'pending' | 'accepted' | 'cancelled', read from all chats.
+function buildOrderDecisions(threads) {
+  const result = {};
+  const answers = [];
+  Object.values(threads || {}).forEach((thread) => {
+    (thread.messages || []).forEach((msg) => {
+      const text = String(msg.text || '').trimStart();
+      const no = extractOrderNumber(text);
+      if (!no) return;
+      if (isPurchaseMessage(text)) {
+        if (!result[no]) result[no] = 'pending';
+      } else if (text.startsWith(ORDER_ACCEPTED_PREFIX)) {
+        answers.push({ no, status: 'accepted', at: msg.createdAt || '' });
+      } else if (text.startsWith(ORDER_CANCELLED_PREFIX)) {
+        answers.push({ no, status: 'cancelled', at: msg.createdAt || '' });
+      }
+    });
+  });
+  // Oldest first, so the latest answer wins.
+  answers
+    .sort((x, y) => String(x.at).localeCompare(String(y.at)))
+    .forEach(({ no, status }) => {
+      result[no] = status;
+    });
+  return result;
+}
+const FEEDBACK_TITLES = {
+  5: 'LOVING SOLESYNDICATE',
+  4: 'GREAT EXPERIENCE',
+  3: 'DECENT, ROOM TO GROW',
+  2: 'NEEDS IMPROVEMENT',
+  1: 'DISAPPOINTED'
+};
 function isListingOwner(product, user) {
   if (!product?.isUserListing || !user?.email || !product?.ownerEmail) {
     return false;
@@ -473,6 +599,26 @@ function isListingOwner(product, user) {
 
 function buildThreadKey(listingId, buyerEmail) {
   return `${String(listingId)}::${buyerEmail.trim().toLowerCase()}`;
+}
+
+// Finds the chat I already have with a given person (any listing, and
+// whichever of us is the buyer or the seller). The chat with the newest
+// message wins; empty chats come last.
+function findExistingThreadWithPerson(threads, myEmail, otherEmail) {
+  const me = String(myEmail || '').trim().toLowerCase();
+  const other = String(otherEmail || '').trim().toLowerCase();
+  const lastActivity = (t) => {
+    const last = t.messages?.[t.messages.length - 1];
+    return last?.createdAt ? new Date(last.createdAt).getTime() || 0 : 0;
+  };
+  const matches = Object.values(threads || {})
+    .filter(
+      (t) =>
+        (t.buyerEmail === me && t.sellerEmail === other) ||
+        (t.sellerEmail === me && t.buyerEmail === other)
+    )
+    .sort((a, b) => lastActivity(b) - lastActivity(a));
+  return matches[0] || null;
 }
 
 function groupMessageRowsIntoThreads(rows) {
@@ -710,6 +856,14 @@ function formatLocation(a) {
   ]
     .filter(Boolean)
     .join(', ');
+}
+
+// Mobile number helpers (Philippine format: 09171234567 or +639171234567).
+function cleanPhone(raw) {
+  return String(raw || '').replace(/[\s()-]/g, '');
+}
+function isValidPhone(raw) {
+  return /^(\+?63|0)9\d{9}$/.test(cleanPhone(raw));
 }
 
 // Full address line for the profile:
@@ -963,7 +1117,7 @@ function AddressPicker({ value, onChange, placeholder }) {
         createPortal(
           <div
             className="ap-overlay"
-            onClick={() => setOpen(false)}
+            {...backdropClose(() => setOpen(false))}
             role="dialog"
             aria-modal="true"
             aria-label="Choose your address"
@@ -1110,6 +1264,8 @@ function AuthModal({
     barangay: ''
   });
   const [postal, setPostal] = useState('');
+  const [phone, setPhone] = useState('');
+  const [onboardPhone, setOnboardPhone] = useState('');
   const [onboardAddr, setOnboardAddr] = useState({
     country: '',
     region: '',
@@ -1138,7 +1294,7 @@ function AuthModal({
 
   const [pendingGoogleProfile, setPendingGoogleProfile] = useState(null);
   const [onboardName, setOnboardName] = useState('');
-  const [onboardBio, setOnboardBio] = useState('');
+  const [onboardRole, setOnboardRole] = useState('Buyer & Seller');
 
   // Everything that happens once we know which Google account is signing in.
   const finishGoogleLogin = async (googleUser) => {
@@ -1162,6 +1318,7 @@ function AuthModal({
           email: cleanEmail,
           location: cloudMatch.location || '',
           address: cloudMatch.address || undefined,
+          phone: cloudMatch.phone || '',
           role: cloudMatch.role || 'Buyer & Seller',
           avatar: googleUser.avatar || cloudMatch.avatar || '',
           bio: cloudMatch.bio || '',
@@ -1188,7 +1345,7 @@ function AuthModal({
     } else {
       setPendingGoogleProfile(googleUser);
       setOnboardName(googleUser.name || '');
-      setOnboardBio('Verified Gmail member • SoleSyndicate community');
+      setOnboardRole('Buyer & Seller');
       setMode('google-onboard');
     }
   };
@@ -1243,6 +1400,10 @@ function AuthModal({
       setError('Please enter your display name and choose your location.');
       return;
     }
+    if (!isValidPhone(onboardPhone)) {
+      setError('Please enter a valid mobile number, e.g. 0917 123 4567.');
+      return;
+    }
 
     setIsSubmitting(true);
     await completeAuth(
@@ -1255,11 +1416,10 @@ function AuthModal({
         email: pendingGoogleProfile.email.trim().toLowerCase(),
         location: onboardLocationText,
         address: { ...onboardAddr },
-        role: 'Buyer & Seller',
+        phone: cleanPhone(onboardPhone),
+        role: onboardRole,
         avatar: pendingGoogleProfile.avatar || '',
-        bio:
-          onboardBio.trim() ||
-          'Verified Gmail member • SoleSyndicate community',
+        bio: `${onboardRole} • ${onboardLocationText}`,
         accessToken: pendingGoogleProfile.accessToken,
         createdAt: new Date().toLocaleDateString('en-US', {
           month: 'short',
@@ -1305,6 +1465,7 @@ function AuthModal({
               cleanEmail.split('@')[0],
             email: cleanEmail,
             location: cloudProfile?.location || '',
+            phone: cloudProfile?.phone || '',
             role: cloudProfile?.role || 'Buyer & Seller',
             avatar: cloudProfile?.avatar || '',
             bio: cloudProfile?.bio || '',
@@ -1336,6 +1497,7 @@ function AuthModal({
             password: cloudProfile.password,
             location: cloudProfile.location || '',
             address: cloudProfile.address || undefined,
+            phone: cloudProfile.phone || '',
             role: cloudProfile.role || 'Buyer & Seller',
             avatar: cloudProfile.avatar || '',
             bio: cloudProfile.bio || '',
@@ -1389,6 +1551,10 @@ function AuthModal({
       setError('Please enter your Gmail address.');
       return;
     }
+    if (!isValidPhone(phone)) {
+      setError('Please enter a valid mobile number, e.g. 0917 123 4567.');
+      return;
+    }
     if (!addr.country || !addr.city || (isPHAddr && !addr.barangay)) {
       setError('Please choose your location (tap the Address row).');
       return;
@@ -1440,6 +1606,7 @@ function AuthModal({
           email: cleanEmail,
           location: cleanLocation,
           address,
+          phone: cleanPhone(phone),
           role,
           avatar: '',
           bio: `${role} • ${cleanLocation}`,
@@ -1474,6 +1641,7 @@ function AuthModal({
         password,
         location: cleanLocation,
         address,
+        phone: cleanPhone(phone),
         role,
         avatar: '',
         bio: `${role} • ${cleanLocation}`,
@@ -1510,7 +1678,7 @@ function AuthModal({
   return (
     <div
       className="qv-backdrop auth-glass-backdrop"
-      onClick={onClose}
+      {...backdropClose(onClose)}
       role="dialog"
       aria-modal="true"
       aria-label="SoleSyndicate Account Authentication"
@@ -1568,8 +1736,7 @@ function AuthModal({
           <>
             <h2 className="auth-glass-title">Almost there</h2>
             <p className="auth-glass-sub">
-              Your Gmail was verified by Google. Confirm your profile to start
-              buying and listing sneakers.
+              Confirm your profile to start buying and listing sneakers.
             </p>
 
             <div className="google-onboard-card auth-glass-card">
@@ -1584,9 +1751,6 @@ function AuthModal({
                 </div>
               )}
               <div>
-                <span className="google-onboard-badge">
-                  ✓ VERIFIED GMAIL ACCOUNT
-                </span>
                 <div className="google-onboard-email">
                   {pendingGoogleProfile.email}
                 </div>
@@ -1614,6 +1778,22 @@ function AuthModal({
                 </span>
               </div>
 
+              <div className="glass-input">
+                <input
+                  id="onboard-phone"
+                  type="tel"
+                  inputMode="tel"
+                  required
+                  aria-label="Mobile number"
+                  autoComplete="tel"
+                  value={onboardPhone}
+                  onChange={(e) =>
+                    setOnboardPhone(e.target.value.replace(/[^\d+\s()-]/g, ''))
+                  }
+                  placeholder="Mobile number (e.g. 0917 123 4567)"
+                />
+              </div>
+
               <AddressPicker
                 value={onboardAddr}
                 onChange={setOnboardAddr}
@@ -1621,14 +1801,18 @@ function AuthModal({
               />
 
               <div className="glass-input">
-                <textarea
-                  id="onboard-bio"
-                  rows={2}
-                  aria-label="Member or seller bio"
-                  value={onboardBio}
-                  onChange={(e) => setOnboardBio(e.target.value)}
-                  placeholder="Short bio"
-                />
+                <select
+                  id="onboard-role"
+                  aria-label="Account role"
+                  value={onboardRole}
+                  onChange={(e) => setOnboardRole(e.target.value)}
+                >
+                  <option value="Buyer & Seller">Buyer &amp; Seller</option>
+                  <option value="Sneaker Buyer">Sneaker Buyer</option>
+                </select>
+                <span className="glass-icon">
+                  <AuthIcon name="chevron" />
+                </span>
               </div>
 
               <button
@@ -1636,7 +1820,7 @@ function AuthModal({
                 className="glass-submit"
                 disabled={isSubmitting}
               >
-                {isSubmitting ? 'Creating account...' : 'Finish & Enter Store'}
+                {isSubmitting ? 'Creating account...' : 'Done'}
               </button>
             </form>
           </>
@@ -1782,6 +1966,25 @@ function AuthModal({
                     <option value="Buyer & Seller">Buyer &amp; Seller</option>
                     <option value="Sneaker Buyer">Sneaker Buyer</option>
                   </select>
+                  <span className="glass-icon">
+                    <AuthIcon name="chevron" />
+                  </span>
+                </div>
+
+                <div className="glass-input">
+                  <input
+                    id="reg-phone"
+                    type="tel"
+                    inputMode="tel"
+                    required
+                    aria-label="Mobile number"
+                    autoComplete="tel"
+                    value={phone}
+                    onChange={(e) =>
+                      setPhone(e.target.value.replace(/[^\d+\s()-]/g, ''))
+                    }
+                    placeholder="Mobile number (e.g. 0917 123 4567)"
+                  />
                 </div>
 
                 <div className="glass-group-title">Address</div>
@@ -1893,7 +2096,12 @@ function getPurchaseReviewTargets(items, user) {
       return; // can't review yourself
     }
     if (!map.has(sellerName)) {
-      map.set(sellerName, { sellerName, location: seller.location, shoes: [] });
+      map.set(sellerName, {
+        sellerName,
+        sellerEmail: ownerEmail,
+        location: seller.location,
+        shoes: []
+      });
     }
     map.get(sellerName).shoes.push(it.name);
   });
@@ -1917,6 +2125,7 @@ function PurchaseReviewModal({ targets, onSubmitReview, onClose }) {
       if (!d?.rating) continue; // optional: skip sellers left unrated
       const res = onSubmitReview({
         sellerName: t.sellerName,
+        sellerEmail: t.sellerEmail,
         rating: d.rating,
         comment: d.comment || '',
         shoeTitle: t.shoes.join(', '),
@@ -1933,7 +2142,7 @@ function PurchaseReviewModal({ targets, onSubmitReview, onClose }) {
   return (
     <div
       className="qv-backdrop"
-      onClick={onClose}
+      {...backdropClose(onClose)}
       role="dialog"
       aria-modal="true"
       aria-label="Review your seller"
@@ -2016,6 +2225,7 @@ function AccountHubModal({
   orders,
   favoritesCount,
   sellerReviewsMap,
+  allBuyerReviews = [],
   onRateOrder,
   onClose,
   onUpdateProfile,
@@ -2030,6 +2240,8 @@ function AccountHubModal({
   // The address chosen at sign-up, ready to edit.
   const [addressDraft, setAddressDraft] = useState(user.address || {});
   const [bioDraft, setBioDraft] = useState(user.bio || '');
+  const [phoneDraft, setPhoneDraft] = useState(user.phone || '');
+  const [phoneError, setPhoneError] = useState('');
   const [savedNotice, setSavedNotice] = useState(false);
 
   // Reviews other users left about me + reviews I wrote about others.
@@ -2037,10 +2249,39 @@ function AccountHubModal({
     { name: user.name },
     sellerReviewsMap
   );
-  const reviewsAboutMe = myReviewSummary.reviews;
+  // Reviews follow the account: by email, by my name, or by the seller name my
+  // listings were posted under (so renaming the profile never hides reviews).
+  const myEmailKey = String(user.email || '').trim().toLowerCase();
+  const myNameKeys = new Set(
+    [user.name, ...userListings.map((p) => p.seller?.name)]
+      .filter(Boolean)
+      .map((n) => String(n).trim().toLowerCase())
+  );
+  const reviewsAboutMe = (() => {
+    const seen = new Set();
+    const out = [];
+    const add = (r) => {
+      if (!r || seen.has(r.id)) return;
+      seen.add(r.id);
+      out.push(r);
+    };
+    myReviewSummary.reviews.forEach(add);
+    allBuyerReviews.forEach((r) => {
+      const byEmail =
+        myEmailKey && String(r.sellerEmail || '').toLowerCase() === myEmailKey;
+      const byName = myNameKeys.has(String(r.sellerName).trim().toLowerCase());
+      if (byEmail || byName) add(r);
+    });
+    return out;
+  })();
 
   const handleSaveProfile = (e) => {
     e.preventDefault();
+    if (phoneDraft.trim() && !isValidPhone(phoneDraft)) {
+      setPhoneError('Enter a valid mobile number, e.g. 0917 123 4567.');
+      return;
+    }
+    setPhoneError('');
     const nextAddress = addressDraft.country
       ? { ...addressDraft, postalCode: user.address?.postalCode || '' }
       : user.address;
@@ -2053,6 +2294,7 @@ function AccountHubModal({
         locationDraft.trim() ||
         user.location,
       address: nextAddress,
+      phone: phoneDraft.trim() ? cleanPhone(phoneDraft) : '',
       bio: bioDraft.trim()
     });
     setSavedNotice(true);
@@ -2062,7 +2304,7 @@ function AccountHubModal({
   return (
     <div
       className="qv-backdrop"
-      onClick={onClose}
+      {...backdropClose(onClose)}
       role="dialog"
       aria-modal="true"
       aria-label="Member Account Hub"
@@ -2107,7 +2349,9 @@ function AccountHubModal({
                 {formatFullAddress(user.address) || user.location}
               </p>
             )}
-            {user.bio && <p className="profile-banner-bio">{user.bio}</p>}
+            {user.phone && (
+              <p className="profile-banner-address">☎ {user.phone}</p>
+            )}
             <button
               type="button"
               className="profile-banner-rating"
@@ -2216,20 +2460,36 @@ function AccountHubModal({
                   />
                 </div>
                 <div className="auth-field">
-                  <label htmlFor="hub-location">ADDRESS</label>
-                  <AddressPicker
-                    value={addressDraft}
-                    onChange={(a) => {
-                      setAddressDraft(a);
-                      setLocationDraft(formatLocation(a));
-                    }}
-                    placeholder={
-                      formatFullAddress(user.address) ||
-                      locationDraft ||
-                      'Choose your address'
-                    }
+                  <label htmlFor="hub-phone">PHONE NUMBER</label>
+                  <input
+                    id="hub-phone"
+                    type="tel"
+                    inputMode="tel"
+                    autoComplete="tel"
+                    value={phoneDraft}
+                    onChange={(e) => setPhoneDraft(e.target.value)}
+                    placeholder="0917 123 4567"
                   />
+                  {phoneError && (
+                    <small style={{ color: '#dc2626' }}>{phoneError}</small>
+                  )}
                 </div>
+              </div>
+
+              <div className="auth-field profile-address-field">
+                <label htmlFor="hub-location">ADDRESS</label>
+                <AddressPicker
+                  value={addressDraft}
+                  onChange={(a) => {
+                    setAddressDraft(a);
+                    setLocationDraft(formatLocation(a));
+                  }}
+                  placeholder={
+                    formatFullAddress(user.address) ||
+                    locationDraft ||
+                    'Choose your address'
+                  }
+                />
               </div>
 
               <div className="auth-field">
@@ -2510,6 +2770,11 @@ export default function App() {
   const [sortBy, setSortBy] = useState('featured');
   const [showCart, setShowCart] = useState(false);
   const [checkoutProduct, setCheckoutProduct] = useState(null);
+  // Items from the bag that are being checked out together.
+  const [cartCheckoutItems, setCartCheckoutItems] = useState(null);
+  const [cartReviewItems, setCartReviewItems] = useState([]);
+  // After the review popup, open My Orders if the buyer tapped "View My Orders".
+  const [hubAfterReview, setHubAfterReview] = useState(false);
   const [ordersHubTab, setOrdersHubTab] = useState(null);
   const [pendingBagItem, setPendingBagItem] = useState(null);
   const [bagToast, setBagToast] = useState('');
@@ -2596,17 +2861,88 @@ export default function App() {
     }
   }, [userReviews]);
 
-  // Seed reviews + user-written reviews, keyed by seller name (newest first).
+  // Reviews saved in the database, so a seller sees them on their profile from any device.
+  const [cloudReviews, setCloudReviews] = useState([]);
+  const loadCloudReviews = useCallback(() => {
+    if (!isSupabaseConfigured) return;
+    fetchSellerReviewsFromSupabase()
+      .then((rows) =>
+        setCloudReviews(
+          rows.map((row) => ({
+            id: `cr-${row.id}`,
+            sellerName: row.seller_name,
+            sellerEmail: row.seller_email || '',
+            reviewerName: row.reviewer_name,
+            reviewerEmail: '',
+            rating: row.rating,
+            comment: row.comment || '',
+            ...(row.shoe_title ? { shoeTitle: row.shoe_title } : {}),
+            verifiedPurchase: Boolean(row.verified_purchase),
+            createdAt: new Date(row.created_at).toLocaleDateString('en-US', {
+              month: 'short',
+              day: 'numeric',
+              year: 'numeric'
+            })
+          }))
+        )
+      )
+      .catch(() => {
+        /* reviews saved in this browser still show */
+      });
+  }, []);
+  useEffect(() => {
+    loadCloudReviews();
+    const refresh = () => {
+      if (document.visibilityState === 'visible') loadCloudReviews();
+    };
+    document.addEventListener('visibilitychange', refresh);
+    return () => document.removeEventListener('visibilitychange', refresh);
+  }, [loadCloudReviews]);
+
+  // Seed reviews + saved reviews, keyed by seller name (newest first).
   const sellerReviewsMap = useMemo(() => {
+    const keyOf = (r) =>
+      `${String(r.sellerName).trim().toLowerCase()}|${String(r.reviewerName)
+        .trim()
+        .toLowerCase()}`;
     const map = {};
     for (const [name, list] of Object.entries(INITIAL_SELLER_REVIEWS)) {
       map[name] = [...list];
+    }
+    // Database reviews: skip ones this browser already has, and older repeats.
+    const localKeys = new Set(userReviews.map(keyOf));
+    const seen = new Set();
+    const cloudOnly = cloudReviews.filter((r) => {
+      const k = keyOf(r);
+      if (localKeys.has(k) || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    for (const r of [...cloudOnly].reverse()) {
+      (map[r.sellerName] = map[r.sellerName] || []).unshift(r);
     }
     for (const r of userReviews) {
       (map[r.sellerName] = map[r.sellerName] || []).unshift(r);
     }
     return map;
-  }, [userReviews]);
+  }, [userReviews, cloudReviews]);
+
+  // Every review written by buyers, so a profile can find its own by account email.
+  const allBuyerReviews = useMemo(() => {
+    const keyOf = (r) =>
+      `${String(r.sellerName).trim().toLowerCase()}|${String(r.reviewerName)
+        .trim()
+        .toLowerCase()}`;
+    const localKeys = new Set(userReviews.map(keyOf));
+    const seen = new Set();
+    const cloudOnly = cloudReviews.filter((r) => {
+      const k = keyOf(r);
+      if (localKeys.has(k) || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    return [...userReviews, ...cloudOnly];
+  }, [userReviews, cloudReviews]);
 
   // Real User-to-User Chat Drawer & Conversation Threads
   const [chatThreads, setChatThreads] = useState({});
@@ -2633,6 +2969,8 @@ export default function App() {
 
   // Sell / List a Product Modal & Form State
   const [showSellModal, setShowSellModal] = useState(false);
+  // True only when a click began on the dark backdrop itself (not inside the form).
+  const sellBackdropPressRef = useRef(false);
   const [pendingOpenSell, setPendingOpenSell] = useState(false);
   const [pendingChatProduct, setPendingChatProduct] = useState(null);
   const [listingToast, setListingToast] = useState('');
@@ -2744,9 +3082,13 @@ export default function App() {
   const [headerHeight, setHeaderHeight] = useState(125);
   const [reviewOffset, setReviewOffset] = useState(0);
 
-  const [newsletterEmail, setNewsletterEmail] = useState('');
-  const [newsletterConsent, setNewsletterConsent] = useState(false);
-  const [newsletterSubmitted, setNewsletterSubmitted] = useState(false);
+  // Website feedback: members send it from the footer and it shows in the reviews above.
+  const [feedbackRows, setFeedbackRows] = useState([]);
+  const [feedbackRating, setFeedbackRating] = useState(5);
+  const [feedbackText, setFeedbackText] = useState('');
+  const [feedbackBusy, setFeedbackBusy] = useState(false);
+  const [feedbackSent, setFeedbackSent] = useState(false);
+  const [feedbackError, setFeedbackError] = useState('');
 
   const [showSustainabilityModal, setShowSustainabilityModal] = useState(false);
 
@@ -3073,6 +3415,19 @@ export default function App() {
 
     const key = buildThreadKey(product.id, myEmail);
     setWaitingSellerProduct(null);
+
+    // If I already have a chat with this same person (any listing, any role),
+    // go back to it instead of opening a new empty one.
+    const existingChat = findExistingThreadWithPerson(
+      chatThreads,
+      myEmail,
+      sellerEmail
+    );
+    if (existingChat) {
+      setActiveThreadKey(existingChat.threadKey);
+      setIsChatDrawerOpen(true);
+      return;
+    }
 
     setChatThreads((prev) => {
       if (prev[key]) return prev;
@@ -3526,6 +3881,22 @@ export default function App() {
     }
   };
 
+  // Accept / cancel a purchase from inside the chat. The answer is posted as a
+  // chat message so both the buyer and the seller see it.
+  const respondToOrder = async (decision, orderNo = '') => {
+    if (!currentUser || isSendingMessage) return;
+    const myName =
+      currentUser.name || currentUser.email.trim().toLowerCase().split('@')[0];
+    const draft = chatInput;
+    const orderText = orderNo ? ` Order ${orderNo}.` : '';
+    const text =
+      decision === 'accept'
+        ? `${ORDER_ACCEPTED_PREFIX} by ${myName}.${orderText} Your pair will be prepared.`
+        : `${ORDER_CANCELLED_PREFIX} by ${myName}.${orderText}`;
+    await sendChatMessage(text);
+    if (draft) setChatInput(draft); // keep anything already typed
+  };
+
   // One-time step: give this member a Supabase login, then send the waiting message.
   const handleEnableMessaging = async (e) => {
     e.preventDefault();
@@ -3575,38 +3946,66 @@ export default function App() {
 
   // After checkout, drop a "<buyer> purchased <shoe>" message into the
   // seller's chat thread for every item, so the seller sees it in Messages.
-  const postPurchaseMessages = async (purchasedItems, buyer) => {
+  const postPurchaseMessages = async (purchasedItems, buyer, placedOrders = []) => {
     if (!buyer?.email || !Array.isArray(purchasedItems)) return;
 
     const myEmail = buyer.email.trim().toLowerCase();
     const myName = buyer.name || myEmail.split('@')[0];
 
-    for (const item of purchasedItems) {
+    // Local copy so several items from the same seller land in one chat.
+    const localThreads = { ...chatThreads };
+
+    for (const [itemIndex, item] of purchasedItems.entries()) {
       const seller = getProductSeller(item);
       const sellerEmail = (item.ownerEmail || 'concierge@solesyndicate.com')
         .trim()
         .toLowerCase();
       if (sellerEmail === myEmail) continue; // don't message yourself
 
-      const key = buildThreadKey(item.id, myEmail);
       const sizeText = item.selectedOption ? `, ${item.selectedOption}` : '';
       const text = `🛍️ ${myName} purchased ${item.name} (${item.qty} pair${
         item.qty > 1 ? 's' : ''
-      }${sizeText}) for ${formatPeso(item.price * item.qty)}.`;
+      }${sizeText}) for ${formatPeso(item.price * item.qty)}.${
+        placedOrders[itemIndex]?.order_number
+          ? ` Order ${placedOrders[itemIndex].order_number}.`
+          : ''
+      }`;
 
-      const baseThread = {
-        threadKey: key,
-        listingId: String(item.id),
-        listingName: item.name,
-        listingImage: item.image,
-        listingPrice: item.price,
-        sellerEmail,
-        sellerName: seller.name,
-        sellerUserId: item.ownerId || null,
-        buyerEmail: myEmail,
-        buyerName: myName,
-        buyerUserId: buyer.id || null
-      };
+      // Use the chat I already have with this seller, if any.
+      const existingChat = findExistingThreadWithPerson(
+        localThreads,
+        myEmail,
+        sellerEmail
+      );
+      const baseThread = existingChat
+        ? {
+            threadKey: existingChat.threadKey,
+            listingId: existingChat.listingId,
+            listingName: existingChat.listingName,
+            listingImage: existingChat.listingImage,
+            listingPrice: existingChat.listingPrice,
+            sellerEmail: existingChat.sellerEmail,
+            sellerName: existingChat.sellerName,
+            sellerUserId: existingChat.sellerUserId,
+            buyerEmail: existingChat.buyerEmail,
+            buyerName: existingChat.buyerName,
+            buyerUserId: existingChat.buyerUserId
+          }
+        : {
+            threadKey: buildThreadKey(item.id, myEmail),
+            listingId: String(item.id),
+            listingName: item.name,
+            listingImage: item.image,
+            listingPrice: item.price,
+            sellerEmail,
+            sellerName: seller.name,
+            sellerUserId: item.ownerId || null,
+            buyerEmail: myEmail,
+            buyerName: myName,
+            buyerUserId: buyer.id || null
+          };
+      const key = baseThread.threadKey;
+      if (!localThreads[key]) localThreads[key] = { ...baseThread, messages: [] };
 
       try {
         const savedRow = await sendMessageInSupabase({
@@ -3614,10 +4013,10 @@ export default function App() {
           listing_name: baseThread.listingName,
           listing_image: baseThread.listingImage,
           listing_price: baseThread.listingPrice,
-          seller_email: sellerEmail,
+          seller_email: baseThread.sellerEmail,
           seller_name: baseThread.sellerName,
-          buyer_email: myEmail,
-          buyer_name: myName,
+          buyer_email: baseThread.buyerEmail,
+          buyer_name: baseThread.buyerName,
           sender_email: myEmail,
           sender_name: myName,
           buyer_user_id: baseThread.buyerUserId,
@@ -3632,6 +4031,11 @@ export default function App() {
           text,
           time: formatMessageTimestamp(savedRow.created_at),
           createdAt: savedRow.created_at
+        };
+
+        localThreads[key] = {
+          ...localThreads[key],
+          messages: [...(localThreads[key].messages || []), msgObj]
         };
 
         setChatThreads((prev) => {
@@ -3763,6 +4167,22 @@ export default function App() {
       qvScrollToPhoto(strip, qvImageIndex);
     }
   }, [qvImageIndex, quickViewProduct]);
+
+  // Load the website feedback that shows in the reviews section.
+  useEffect(() => {
+    if (!isSupabaseConfigured) return undefined;
+    let cancelled = false;
+    fetchSiteFeedbackFromSupabase()
+      .then((rows) => {
+        if (!cancelled) setFeedbackRows(rows);
+      })
+      .catch(() => {
+        /* the seller testimonials still show */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // One login, not two: a member who is already signed in with Google but has no Supabase
   // login yet (signed in before this existed) gets it linked automatically. Google confirms
@@ -4015,6 +4435,7 @@ export default function App() {
   // One review per reviewer per seller (writing again updates it).
   const handleSubmitReview = ({
     sellerName,
+    sellerEmail = '',
     rating,
     comment,
     shoeTitle,
@@ -4036,6 +4457,7 @@ export default function App() {
       {
         id: `ur-${Date.now()}`,
         sellerName,
+        sellerEmail: String(sellerEmail || '').trim().toLowerCase(),
         reviewerName,
         reviewerEmail: email,
         rating: stars,
@@ -4052,15 +4474,52 @@ export default function App() {
         (r) => !(r.reviewerEmail === email && r.sellerName === sellerName)
       )
     ]);
+
+    // Save it to the seller's profile in the database (shows for everyone).
+    if (isSupabaseConfigured) {
+      saveSellerReviewToSupabase({
+        sellerName,
+        sellerEmail,
+        reviewerName,
+        reviewerEmail: email,
+        rating: stars,
+        comment: text.slice(0, 400),
+        shoeTitle,
+        verifiedPurchase
+      })
+        .then(() => {
+          loadCloudReviews();
+          setBagToast(`Your review was saved to ${sellerName}'s profile.`);
+          setTimeout(() => setBagToast(''), 3500);
+        })
+        .catch((err) => {
+          const msg = String(err?.message || '');
+          const notSetUp = /seller_reviews|submit_seller_review|schema cache|does not exist|could not find/i.test(msg);
+          setBagToast(
+            notSetUp
+              ? "Review saved on this device only. Run supabase/migrations/202612100001_seller_reviews.sql in the Supabase SQL Editor so the seller can see it."
+              : `Review saved on this device only: ${msg}`
+          );
+          setTimeout(() => setBagToast(''), 9000);
+        });
+    }
     return { ok: true };
   };
 
   const handleDeleteReview = (reviewId) => {
     if (!currentUser) return;
     const email = currentUser.email.trim().toLowerCase();
+    const target = userReviews.find(
+      (r) => r.id === reviewId && r.reviewerEmail === email
+    );
     setUserReviews((prev) =>
       prev.filter((r) => !(r.id === reviewId && r.reviewerEmail === email))
     );
+    if (target && isSupabaseConfigured) {
+      deleteSellerReviewFromSupabase(email, target.sellerName)
+        .then(loadCloudReviews)
+        .catch((err) => console.warn('Could not remove the review:', err.message));
+    }
   };
 
   const handlePublishListing = async (e) => {
@@ -4317,6 +4776,14 @@ export default function App() {
       setListingToast(err.message || 'Unable to delete listing.');
       setTimeout(() => setListingToast(''), 4500);
     }
+  };
+
+  // Close the checkout sheet. (No review pop-up after an order; reviews are
+  // still available from Order History > "Review seller".)
+  const closeCheckoutSheet = () => {
+    setCartReviewItems([]);
+    setCheckoutProduct(null);
+    setCartCheckoutItems(null);
   };
 
   // ---------- Stock: every pair has a limit; sellers set it, sales use it up ----------
@@ -4600,16 +5067,54 @@ export default function App() {
     }
   };
 
-  const handleNewsletterSubmit = (e) => {
+  const handleFeedbackSubmit = async (e) => {
     e.preventDefault();
-    if (!newsletterEmail.trim()) return;
-    setNewsletterSubmitted(true);
-    setNewsletterEmail('');
+    if (!currentUser) {
+      setAuthModalMode('login');
+      return;
+    }
+    const message = feedbackText.trim().replace(/\s+/g, ' ');
+    if (message.length < 5) {
+      setFeedbackError('Please write at least a few words.');
+      return;
+    }
+    setFeedbackBusy(true);
+    setFeedbackError('');
+    try {
+      await saveSiteFeedbackToSupabase({
+        name: currentUser.name || currentUser.email.split('@')[0],
+        email: currentUser.email,
+        rating: feedbackRating,
+        message
+      });
+      const rows = await fetchSiteFeedbackFromSupabase().catch(() => null);
+      if (rows) setFeedbackRows(rows);
+      setReviewOffset(0);
+      setFeedbackText('');
+      setFeedbackSent(true);
+    } catch (err) {
+      setFeedbackError(err.message || 'Could not send your feedback.');
+    } finally {
+      setFeedbackBusy(false);
+    }
   };
 
+  // Feedback cards first (newest on top), then the seller testimonials.
+  const allReviews = [
+    ...feedbackRows.map((row, i) => ({
+      id: `feedback-${row.id}`,
+      theme: i % 2 === 0 ? 'dark' : 'light',
+      title: `"${FEEDBACK_TITLES[row.rating] || 'WEBSITE FEEDBACK'}"`,
+      body: `"${row.message}"`,
+      author: `${String(row.author_name || 'MEMBER').toUpperCase()} • WEBSITE FEEDBACK (★ ${Number(
+        row.rating
+      ).toFixed(1)})`
+    })),
+    ...CUSTOMER_REVIEWS
+  ];
   const visibleReviews = [
-    CUSTOMER_REVIEWS[reviewOffset % CUSTOMER_REVIEWS.length],
-    CUSTOMER_REVIEWS[(reviewOffset + 1) % CUSTOMER_REVIEWS.length]
+    allReviews[reviewOffset % allReviews.length],
+    allReviews[(reviewOffset + 1) % allReviews.length]
   ];
 
   const savedCount = allProducts.filter((p) => hasFav(favorites, p.id)).length;
@@ -4912,21 +5417,23 @@ export default function App() {
                       onClick={() => openQuickView(item)}
                     >
                       {item.badge && <span className="bs-tag">{item.badge}</span>}
-                      <button
-                        type="button"
-                        className={`bs-heart-btn ${isFav ? 'active' : ''}`}
-                        aria-label="Save item"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleFavorite(item.id);
-                        }}
-                      >
-                        {isFav ? (
-                          <Heart solid color="#e11d48" size={17} />
-                        ) : (
-                          <Heart color="#18181b" size={17} />
-                        )}
-                      </button>
+                      {!isOwnListing(item) && (
+                        <button
+                          type="button"
+                          className={`bs-heart-btn ${isFav ? 'active' : ''}`}
+                          aria-label="Save item"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleFavorite(item.id);
+                          }}
+                        >
+                          {isFav ? (
+                            <Heart solid color="#e11d48" size={17} />
+                          ) : (
+                            <Heart color="#18181b" size={17} />
+                          )}
+                        </button>
+                      )}
                       <img
                         src={item.image}
                         alt={item.name}
@@ -5277,26 +5784,28 @@ export default function App() {
                               )}
                             </div>
 
-                            <button
-                              type="button"
-                              className={`heart-btn ${isFav ? 'active' : ''}`}
-                              aria-pressed={isFav}
-                              aria-label={
-                                isFav
-                                  ? `Remove ${product.name} from saved`
-                                  : `Save ${product.name}`
-                              }
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleFavorite(product.id);
-                              }}
-                            >
-                              {isFav ? (
-                                <Heart solid color="#e11d48" size={18} />
-                              ) : (
-                                <Heart color="#18181b" size={18} />
-                              )}
-                            </button>
+                            {!isOwnListing(product) && (
+                              <button
+                                type="button"
+                                className={`heart-btn ${isFav ? 'active' : ''}`}
+                                aria-pressed={isFav}
+                                aria-label={
+                                  isFav
+                                    ? `Remove ${product.name} from saved`
+                                    : `Save ${product.name}`
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleFavorite(product.id);
+                                }}
+                              >
+                                {isFav ? (
+                                  <Heart solid color="#e11d48" size={18} />
+                                ) : (
+                                  <Heart color="#18181b" size={18} />
+                                )}
+                              </button>
+                            )}
 
                             <img
                               src={product.image}
@@ -5440,16 +5949,16 @@ export default function App() {
                                   ? 'All in your bag'
                                   : '+ Add to Bag'}
                               </button>
-                              <button
-                                type="button"
-                                className="add-btn buy-now-btn"
-                                disabled={
-                                  isOwnListing(product) || stockOf(product) <= 0
-                                }
-                                onClick={() => setCheckoutProduct(product)}
-                              >
-                                Buy Now
-                              </button>
+                              {/* No Buy Now on your own listing, or when it is sold out */}
+                              {!isOwnListing(product) && stockOf(product) > 0 && (
+                                <button
+                                  type="button"
+                                  className="add-btn buy-now-btn"
+                                  onClick={() => setCheckoutProduct(product)}
+                                >
+                                  Buy Now
+                                </button>
+                              )}
                             </div>
                           </div>
                         </article>
@@ -5465,11 +5974,12 @@ export default function App() {
         <section className="reviews-section">
           <div className="ryst-container reviews-layout">
             <div>
-              <h2 className="ryst-eyebrow-heading">SELLER REVIEWS</h2>
+              <h2 className="ryst-eyebrow-heading">REVIEWS &amp; FEEDBACK</h2>
               <p className="reviews-sub">
                 Verified buyers review the seller, not the shoe: how they
                 communicate, how honest they are and how smooth the meetup or
-                delivery goes.
+                delivery goes. Members also share feedback about the website
+                below.
               </p>
             </div>
 
@@ -5481,8 +5991,7 @@ export default function App() {
                 onClick={() =>
                   setReviewOffset(
                     (prev) =>
-                      (prev - 1 + CUSTOMER_REVIEWS.length) %
-                      CUSTOMER_REVIEWS.length
+                      (prev - 1 + allReviews.length) % allReviews.length
                   )
                 }
               >
@@ -5510,7 +6019,7 @@ export default function App() {
                 aria-label="Next review"
                 onClick={() =>
                   setReviewOffset(
-                    (prev) => (prev + 1) % CUSTOMER_REVIEWS.length
+                    (prev) => (prev + 1) % allReviews.length
                   )
                 }
               >
@@ -5574,46 +6083,94 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="ryst-newsletter-card">
-                <h3>
-                  Get 20% off your first verified pair &amp; early drop alerts.
-                </h3>
+              <div className="ryst-newsletter-card feedback-card">
+                <h3>Tell us what you think of SoleSyndicate.</h3>
 
-                {newsletterSubmitted ? (
+                {feedbackSent ? (
                   <div className="newsletter-success">
-                    You&apos;re in! Use code <strong>STRIDE20</strong> at
-                    checkout for 20% off your order.
+                    Thank you! Your feedback is now in the reviews above.
+                    <button
+                      type="button"
+                      className="feedback-link"
+                      onClick={() => setFeedbackSent(false)}
+                    >
+                      Write another
+                    </button>
+                  </div>
+                ) : !currentUser ? (
+                  <div>
+                    <p className="feedback-note">
+                      Sign in to share your feedback. It shows up in the
+                      reviews on this page.
+                    </p>
+                    <button
+                      type="button"
+                      className="feedback-submit"
+                      onClick={() => setAuthModalMode('login')}
+                    >
+                      SIGN IN
+                    </button>
                   </div>
                 ) : (
-                  <form onSubmit={handleNewsletterSubmit}>
-                    <label
-                      htmlFor="footer-email"
-                      className="newsletter-label"
+                  <form onSubmit={handleFeedbackSubmit}>
+                    <span className="newsletter-label">YOUR RATING</span>
+                    <div
+                      className="feedback-stars"
+                      role="radiogroup"
+                      aria-label="Rating"
                     >
-                      EMAIL ADDRESS
-                    </label>
-                    <div className="newsletter-input-row">
-                      <input
-                        id="footer-email"
-                        type="email"
-                        required
-                        value={newsletterEmail}
-                        onChange={(e) => setNewsletterEmail(e.target.value)}
-                        placeholder="you@gmail.com"
-                      />
-                      <button type="submit">JOIN</button>
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          role="radio"
+                          aria-checked={feedbackRating === n}
+                          aria-label={`${n} star${n > 1 ? 's' : ''}`}
+                          className={n <= feedbackRating ? 'on' : ''}
+                          onClick={() => setFeedbackRating(n)}
+                        >
+                          ★
+                        </button>
+                      ))}
                     </div>
 
-                    <label className="newsletter-checkbox">
-                      <input
-                        type="checkbox"
-                        checked={newsletterConsent}
-                        onChange={(e) =>
-                          setNewsletterConsent(e.target.checked)
-                        }
-                      />
-                      <span>Send me restock &amp; limited release alerts</span>
+                    <label
+                      htmlFor="footer-feedback"
+                      className="newsletter-label"
+                    >
+                      YOUR FEEDBACK
                     </label>
+                    <textarea
+                      id="footer-feedback"
+                      className="feedback-text"
+                      rows={4}
+                      maxLength={280}
+                      required
+                      value={feedbackText}
+                      onChange={(e) => {
+                        setFeedbackText(e.target.value);
+                        if (feedbackError) setFeedbackError('');
+                      }}
+                      placeholder="What do you like? What should we improve?"
+                    />
+                    <div className="feedback-foot">
+                      <span>
+                        {feedbackText.length}/280 · posting as{' '}
+                        {currentUser.name || currentUser.email.split('@')[0]}
+                      </span>
+                      <button
+                        type="submit"
+                        className="feedback-submit"
+                        disabled={feedbackBusy}
+                      >
+                        {feedbackBusy ? 'SENDING…' : 'SEND'}
+                      </button>
+                    </div>
+                    {feedbackError && (
+                      <div className="feedback-error" role="alert">
+                        {feedbackError}
+                      </div>
+                    )}
                   </form>
                 )}
               </div>
@@ -5631,7 +6188,7 @@ export default function App() {
       {isChatDrawerOpen && currentUser && (
         <div
           className="bag-backdrop"
-          onClick={() => setIsChatDrawerOpen(false)}
+          {...backdropClose(() => setIsChatDrawerOpen(false))}
           role="dialog"
           aria-modal="true"
           aria-label="Direct user-to-user messages"
@@ -5785,8 +6342,22 @@ export default function App() {
                   </p>
                 </div>
               ) : (
-                activeThread.messages.map((msg) => {
+                (() => {
+                  const { decisions, hidden } = resolveOrderDecisions(
+                    activeThread.messages
+                  );
+                  return activeThread.messages.map((msg, msgIndex) => {
+                  // Answers already shown inside their purchase bubble.
+                  if (hidden.has(msgIndex)) return null;
                   const isMine = msg.senderEmail === myEmailLower;
+                  const isPurchase = isPurchaseMessage(msg.text);
+                  const purchaseOrderNo = isPurchase
+                    ? extractOrderNumber(msg.text)
+                    : '';
+                  const orderDecision = isPurchase
+                    ? decisions[msgIndex] || null
+                    : null;
+                  const isCancelled = orderDecision?.type === 'cancelled';
                   return (
                     <div
                       key={msg.id}
@@ -5794,7 +6365,23 @@ export default function App() {
                         isMine ? 'buyer' : 'seller'
                       }`}
                     >
-                      <div className="chat-bubble">
+                      {isCancelled ? (
+                        // Cancelled: the purchase bubble turns into a dark
+                        // "Order cancelled" bubble.
+                        <div className="chat-bubble order-cancelled">
+                          <p>
+                            {ORDER_CANCELLED_PREFIX} by {orderDecision.by}.
+                          </p>
+                          <span className="chat-time">
+                            {orderDecision.time || msg.time}
+                          </span>
+                        </div>
+                      ) : (
+                      <div
+                        className={`chat-bubble ${
+                          isPurchaseMessage(msg.text) ? 'purchase' : ''
+                        }`}
+                      >
                         {!isMine && (
                           <div
                             style={{
@@ -5808,11 +6395,44 @@ export default function App() {
                           </div>
                         )}
                         <p>{msg.text}</p>
-                        <span className="chat-time">{msg.time}</span>
+                        {isPurchase && orderDecision && (
+                          <div
+                            className={`chat-order-status ${orderDecision.type}`}
+                          >
+                            ✓ Order accepted
+                          </div>
+                        )}
+                        {isPurchase &&
+                          !orderDecision &&
+                          isCurrentUserSellerInThread && (
+                          <div className="chat-order-actions">
+                            <button
+                              type="button"
+                              className="chat-order-btn accept"
+                              disabled={isSendingMessage}
+                              onClick={() => respondToOrder('accept', purchaseOrderNo)}
+                            >
+                              Accept
+                            </button>
+                            <button
+                              type="button"
+                              className="chat-order-btn cancel"
+                              disabled={isSendingMessage}
+                              onClick={() => respondToOrder('cancel', purchaseOrderNo)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+                        <span className="chat-time">
+                          {orderDecision?.time || msg.time}
+                        </span>
                       </div>
+                      )}
                     </div>
                   );
-                })
+                  });
+                })()
               )}
               <div ref={chatMessagesEndRef} />
             </div>
@@ -5953,7 +6573,17 @@ export default function App() {
       {showSellModal && currentUser && (
         <div
           className="qv-backdrop"
-          onClick={() => closeSellModal()}
+          onMouseDown={(e) => {
+            sellBackdropPressRef.current = e.target === e.currentTarget;
+          }}
+          onClick={(e) => {
+            // Dragging or selecting text and letting go outside the form must not close it.
+            const startedOnBackdrop = sellBackdropPressRef.current;
+            sellBackdropPressRef.current = false;
+            if (e.target === e.currentTarget && startedOnBackdrop) {
+              closeSellModal();
+            }
+          }}
           role="dialog"
           aria-modal="true"
           aria-labelledby="sell-modal-title"
@@ -6364,7 +6994,7 @@ export default function App() {
       {quickViewProduct && (
         <div
           className="qv-backdrop"
-          onClick={closeQuickView}
+          {...backdropClose(closeQuickView)}
           role="dialog"
           aria-modal="true"
         >
@@ -6741,20 +7371,22 @@ export default function App() {
                     : `Add to Bag — ${formatPeso(quickViewProduct.price * modalQty)}`}
                 </button>
 
-                <button
-                  type="button"
-                  className={`qv-heart-btn ${
-                    hasFav(favorites, quickViewProduct.id) ? 'active' : ''
-                  }`}
-                  aria-label="Save item"
-                  onClick={() => toggleFavorite(quickViewProduct.id)}
-                >
-                  {hasFav(favorites, quickViewProduct.id) ? (
-                    <Heart solid color="#e11d48" size={20} />
-                  ) : (
-                    <Heart color="#18181b" size={20} />
-                  )}
-                </button>
+                {!isOwnListing(quickViewProduct) && (
+                  <button
+                    type="button"
+                    className={`qv-heart-btn ${
+                      hasFav(favorites, quickViewProduct.id) ? 'active' : ''
+                    }`}
+                    aria-label="Save item"
+                    onClick={() => toggleFavorite(quickViewProduct.id)}
+                  >
+                    {hasFav(favorites, quickViewProduct.id) ? (
+                      <Heart solid color="#e11d48" size={20} />
+                    ) : (
+                      <Heart color="#18181b" size={20} />
+                    )}
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -6765,7 +7397,7 @@ export default function App() {
       {showSustainabilityModal && (
         <div
           className="qv-backdrop"
-          onClick={() => setShowSustainabilityModal(false)}
+          {...backdropClose(() => setShowSustainabilityModal(false))}
           role="dialog"
           aria-modal="true"
         >
@@ -6810,7 +7442,7 @@ export default function App() {
       {showCart && (
         <div
           className="bag-backdrop"
-          onClick={() => setShowCart(false)}
+          {...backdropClose(() => setShowCart(false))}
           role="dialog"
           aria-modal="true"
         >
@@ -6856,7 +7488,9 @@ export default function App() {
             <div className="bag-items-scroll">
               {cart.length === 0 ? (
                 <div className="bag-empty">
-                  <div className="bag-empty-icon">👟</div>
+                  <div className="bag-empty-icon">
+                    <img src={runningShoesIcon} alt="" />
+                  </div>
                   <h3>Your bag is empty</h3>
                   <p>
                     Explore verified sneakers across all brands to add your
@@ -6997,7 +7631,7 @@ export default function App() {
                 <button
                   type="button"
                   className="bag-checkout-btn"
-                  onClick={async () => {
+                  onClick={() => {
                     // Own listings can't be bought (e.g. added before signing in).
                     const ownItems = cart.filter((item) => isOwnListing(item));
                     if (ownItems.length > 0) {
@@ -7008,44 +7642,14 @@ export default function App() {
                       setTimeout(() => setListingToast(''), 5000);
                       return;
                     }
-                    try {
-                      await commitStockForOrder(cart);
-                    } catch (err) {
-                      setListingToast(err.message || 'Could not place the order.');
-                      setTimeout(() => setListingToast(''), 5000);
+                    if (!currentUser) {
+                      setShowCart(false);
+                      setAuthModalMode('login');
                       return;
                     }
-                    if (currentUser) {
-                      const newOrder = {
-                        id: Math.floor(100000 + Math.random() * 900000),
-                        userEmail: currentUser.email,
-                        date: new Date().toLocaleDateString('en-US', {
-                          month: 'short',
-                          day: 'numeric',
-                          year: 'numeric'
-                        }),
-                        total: formatMoney(grandTotal),
-                        items: cart
-                      };
-                      setOrders((prev) => [newOrder, ...prev]);
-                      // Tell each seller in their chat: "<name> purchased <shoe>".
-                      postPurchaseMessages(cart, currentUser);
-                    }
-
-                    alert(
-                      `Order confirmed! Total: ₱${formatMoney(grandTotal)}.${
-                        currentUser ? ` Receipt sent to ${currentUser.email}.` : ''
-                      } Thank you for shopping at SoleSyndicate.`
-                    );
-                    if (currentUser) {
-                      // Optional: let the buyer review their seller(s).
-                      setPurchaseReviewTargets(
-                        getPurchaseReviewTargets(cart, currentUser)
-                      );
-                    }
-                    setCart([]);
-                    setAppliedPromo('');
+                    // Go to the checkout sheet with everything in the bag.
                     setShowCart(false);
+                    setCartCheckoutItems(cart);
                   }}
                 >
                   <span>Proceed to Checkout</span>
@@ -7118,6 +7722,7 @@ export default function App() {
           orders={orders}
           favoritesCount={favorites.length}
           sellerReviewsMap={sellerReviewsMap}
+          allBuyerReviews={allBuyerReviews}
           onRateOrder={(order) =>
             setPurchaseReviewTargets(
               getPurchaseReviewTargets(order.items, currentUser)
@@ -7137,17 +7742,119 @@ export default function App() {
         <PurchaseReviewModal
           targets={purchaseReviewTargets}
           onSubmitReview={handleSubmitReview}
-          onClose={() => setPurchaseReviewTargets([])}
+          onClose={() => {
+            setPurchaseReviewTargets([]);
+            if (hubAfterReview) {
+              setHubAfterReview(false);
+              setOrdersHubTab('BUYER');
+            }
+          }}
         />
       )}
 
-      {checkoutProduct && (
+      {(checkoutProduct || cartCheckoutItems) && (
         <CheckoutSheet
-          product={checkoutProduct}
-          onClose={() => setCheckoutProduct(null)}
+          product={cartCheckoutItems ? cartCheckoutItems[0] : checkoutProduct}
+          cartItems={cartCheckoutItems}
+          sizes={
+            cartCheckoutItems ? [] : checkoutProduct.options || []
+          }
+          getStock={(prod, option) => stockOf(prod, option)}
+          renderAddressPicker={(value, onChange) => (
+            <AddressPicker
+              value={value}
+              onChange={onChange}
+              placeholder="Region, Province, City, Barangay"
+            />
+          )}
+          formatAddress={(a) => formatFullAddress(a, { withPostal: true })}
+          onOrderPlaced={async (orders, info) => {
+            if (!cartCheckoutItems) {
+              const { option, qty } = info;
+              // Offer the optional seller review once the buyer leaves the sheet.
+              if (currentUser) {
+                setCartReviewItems((prev) => [
+                  ...prev,
+                  { ...checkoutProduct, selectedOption: option, qty }
+                ]);
+                // Tell the seller in chat so they can accept or cancel.
+                postPurchaseMessages(
+                  [{ ...checkoutProduct, selectedOption: option, qty }],
+                  currentUser,
+                  [orders]
+                );
+              }
+              return commitStockForOrder([
+                { ...checkoutProduct, selectedOption: option, qty }
+              ]);
+            }
+            // Bag checkout: use up stock, record the order, tell the sellers.
+            const placedItems = info.items;
+            await commitStockForOrder(placedItems);
+            const placedKeys = new Set(placedItems.map((it) => it.cartKey));
+            const remaining = cart.filter((it) => !placedKeys.has(it.cartKey));
+            setCart(remaining);
+            // Partly ordered: drop the ordered items from the sheet so they
+            // are not ordered twice when the buyer tries again.
+            if (info.partial) {
+              setCartCheckoutItems((prev) =>
+                prev ? prev.filter((it) => !placedKeys.has(it.cartKey)) : prev
+              );
+            }
+            if (remaining.length === 0) setAppliedPromo('');
+            if (currentUser) {
+              const total = (orders || []).reduce(
+                (sum, o) => sum + Number(o.grand_total || 0),
+                0
+              );
+              setOrders((prev) => [
+                {
+                  id: Math.floor(100000 + Math.random() * 900000),
+                  userEmail: currentUser.email,
+                  date: new Date().toLocaleDateString('en-US', {
+                    month: 'short',
+                    day: 'numeric',
+                    year: 'numeric'
+                  }),
+                  total: formatMoney(total),
+                  items: placedItems
+                },
+                ...prev
+              ]);
+              postPurchaseMessages(placedItems, currentUser, orders || []);
+              setCartReviewItems((prev) => [...prev, ...placedItems]);
+            }
+          }}
+          profile={
+            currentUser
+              ? {
+                  id: currentUser.id || '',
+                  name: currentUser.name || '',
+                  phone: currentUser.phone || '',
+                  addressObj: currentUser.address || null,
+                  address:
+                    formatFullAddress(currentUser.address, {
+                      withPostal: true
+                    }) ||
+                    currentUser.location ||
+                    ''
+                }
+              : null
+          }
+          onRemoveItem={(cartKey) => {
+            removeFromCart(cartKey);
+            const next = (cartCheckoutItems || []).filter(
+              (it) => it.cartKey !== cartKey
+            );
+            if (next.length === 0) closeCheckoutSheet();
+            else setCartCheckoutItems(next);
+          }}
+          onClose={closeCheckoutSheet}
           onOrderComplete={() => {
-            setCheckoutProduct(null);
-            if (currentUser) setOrdersHubTab('BUYER');
+            closeCheckoutSheet();
+            if (!currentUser) return;
+            // Straight to My Orders (no review pop-up in between).
+            setOrdersHubTab('BUYER');
           }}
         />
       )}
@@ -7155,7 +7862,7 @@ export default function App() {
       {pendingBagItem && (
         <div
           className="bag-confirm-overlay"
-          onClick={() => setPendingBagItem(null)}
+          {...backdropClose(() => setPendingBagItem(null))}
         >
           <div
             className="bag-confirm-modal"
@@ -7191,6 +7898,43 @@ export default function App() {
               </div>
             </div>
 
+            {Array.isArray(pendingBagItem.options) &&
+              pendingBagItem.options.length > 0 && (
+                <div className="bag-confirm-sizes">
+                  <div className="bag-confirm-sizes-head">
+                    <span className="bag-confirm-sizes-label">
+                      {getOptionTypeName(pendingBagItem.optionLabel)}
+                    </span>
+                    <span className="bag-confirm-sizes-value">
+                      {pendingBagItem.selectedSize}
+                    </span>
+                  </div>
+                  <div className="bag-confirm-size-pills">
+                    {pendingBagItem.options.map((opt) => {
+                      const soldOut = stockOf(pendingBagItem, opt) <= 0;
+                      return (
+                        <button
+                          key={opt}
+                          type="button"
+                          className={`bag-size-pill ${
+                            pendingBagItem.selectedSize === opt ? 'active' : ''
+                          } ${soldOut ? 'sold-out' : ''}`}
+                          disabled={soldOut}
+                          title={soldOut ? `${opt} is sold out` : undefined}
+                          onClick={() =>
+                            setPendingBagItem((cur) =>
+                              cur ? { ...cur, selectedSize: opt } : cur
+                            )
+                          }
+                        >
+                          {opt}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
             <div className="bag-confirm-actions">
               <button
                 type="button"
@@ -7220,11 +7964,18 @@ export default function App() {
       {currentUser && ordersHubTab && (
         <OrdersHubModal
           initialTab={ordersHubTab}
+          userId={currentUser.id || ''}
+          orderDecisions={buildOrderDecisions(chatThreads)}
           onClose={() => setOrdersHubTab(null)}
         />
       )}
 
-      {currentUser && !checkoutProduct && !quickViewProduct && !showCart && !pendingBagItem && (
+      {currentUser &&
+        !checkoutProduct &&
+        !quickViewProduct &&
+        !showCart &&
+        !pendingBagItem &&
+        !isChatDrawerOpen && (
         <button
           type="button"
           className="floating-circle-btn"

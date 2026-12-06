@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
+import { backdropClose } from '../backdropClose';
 import {
   DEFAULT_BUYER,
   DEFAULT_SELLER,
   confirmPayment,
   fetchOrders,
   fetchSellerWallet,
+  readCachedOrders,
   formatPHP,
   transitionOrder,
 } from '../../services/transactionService';
@@ -20,9 +22,15 @@ const STATUS_META = {
   CANCELLED: { label: 'Cancelled', cls: 'bad' },
   RETURN_REQUESTED: { label: 'Return Requested', cls: 'warn' },
   REFUNDED: { label: 'Refunded', cls: 'bad' },
+  PENDING_SELLER: { label: 'Waiting for Seller', cls: 'warn' },
 };
 
-export default function OrdersHubModal({ initialTab = 'BUYER', onClose }) {
+export default function OrdersHubModal({
+  initialTab = 'BUYER',
+  userId,
+  orderDecisions = {},
+  onClose,
+}) {
   const [role, setRole] = useState(initialTab);
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [orders, setOrders] = useState([]);
@@ -34,17 +42,37 @@ export default function OrdersHubModal({ initialTab = 'BUYER', onClose }) {
   const loadData = useCallback(async () => {
     setErrorMsg('');
     try {
-      const userId = role === 'SELLER' ? DEFAULT_SELLER.id : DEFAULT_BUYER.id;
-      const list = await fetchOrders({ role, userId });
+      // Your own account first; the old shared test id is kept so earlier orders still show.
+      const legacyId = role === 'SELLER' ? DEFAULT_SELLER.id : DEFAULT_BUYER.id;
+      const ids = [userId, legacyId].filter(Boolean);
+      let list = [];
+      let fetchErr = null;
+      try {
+        list = await fetchOrders({ role, userId: ids });
+      } catch (err) {
+        fetchErr = err;
+      }
+      if (role === 'BUYER') {
+        // Add orders placed in this browser that the server list did not return.
+        const have = new Set(list.map((o) => String(o.id)));
+        const local = readCachedOrders(ids).filter((o) => !have.has(String(o.id)));
+        list = [...list, ...local].sort(
+          (a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)
+        );
+      }
+      if (fetchErr && list.length === 0) throw fetchErr;
       setOrders(list);
       if (role === 'SELLER') {
-        const w = await fetchSellerWallet(DEFAULT_SELLER.id);
+        let w = await fetchSellerWallet(userId || DEFAULT_SELLER.id);
+        if (userId && (w.ledger || []).length === 0) {
+          w = await fetchSellerWallet(DEFAULT_SELLER.id);
+        }
         setWalletData(w);
       }
     } catch (err) {
       setErrorMsg(err.message);
     }
-  }, [role]);
+  }, [role, userId]);
 
   useEffect(() => {
     loadData();
@@ -63,15 +91,37 @@ export default function OrdersHubModal({ initialTab = 'BUYER', onClose }) {
     }
   };
 
-  const filteredOrders = orders.filter((o) => {
-    if (statusFilter === 'ALL') return true;
-    if (statusFilter === 'ACTIVE') return ['UNPAID', 'AWAITING_SHIPMENT', 'AWAITING_COLLECTION', 'IN_TRANSIT', 'DELIVERED'].includes(o.status);
-    if (statusFilter === 'ISSUE') return ['CANCELLED', 'RETURN_REQUESTED', 'REFUNDED'].includes(o.status);
-    return o.status === statusFilter;
-  });
+  // The seller's Accept / Cancel in the chat decides where an order sits:
+  //  - not answered yet  -> only under "All" (Waiting for Seller)
+  //  - accepted          -> "All" and "To Ship"
+  //  - cancelled         -> "All" and "Cancel / Refund"
+  // Orders with no chat message (older ones) keep their normal status.
+  const withDecision = (o) => {
+    const decision = orderDecisions[o.order_number];
+    if (decision === 'cancelled' && !['COMPLETED', 'REFUNDED'].includes(o.status)) {
+      return { ...o, status: 'CANCELLED' };
+    }
+    if (
+      decision === 'pending' &&
+      ['AWAITING_SHIPMENT', 'AWAITING_COLLECTION'].includes(o.status)
+    ) {
+      return { ...o, status: 'PENDING_SELLER' };
+    }
+    return o;
+  };
+  const shownOrders = orders.map(withDecision);
+
+  const matchesFilter = (o, filter) => {
+    if (filter === 'ALL') return true;
+    if (filter === 'ACTIVE') return ['PENDING_SELLER', 'UNPAID', 'AWAITING_SHIPMENT', 'AWAITING_COLLECTION', 'IN_TRANSIT', 'DELIVERED'].includes(o.status);
+    if (filter === 'ISSUE') return ['CANCELLED', 'RETURN_REQUESTED', 'REFUNDED'].includes(o.status);
+    return o.status === filter;
+  };
+
+  const filteredOrders = shownOrders.filter((o) => matchesFilter(o, statusFilter));
 
   return (
-    <div className="tx-overlay" onClick={onClose}>
+    <div className="tx-overlay" {...backdropClose(onClose)}>
       <div className="tx-hub" onClick={(e) => e.stopPropagation()}>
         <div className="tx-header">
           <h2>Orders Hub</h2>
@@ -124,15 +174,27 @@ export default function OrdersHubModal({ initialTab = 'BUYER', onClose }) {
               { id: 'DELIVERED', label: 'Delivered' },
               { id: 'COMPLETED', label: 'Completed' },
               { id: 'ISSUE', label: 'Cancel / Refund' },
-            ].map((t) => (
-              <button
-                key={t.id}
-                className={statusFilter === t.id ? 'active' : ''}
-                onClick={() => setStatusFilter(t.id)}
-              >
-                {t.label}
-              </button>
-            ))}
+            ].map((t) => {
+              // How many orders are in this tab (badge hidden when 0).
+              const count = shownOrders.filter((o) => matchesFilter(o, t.id)).length;
+              return (
+                <button
+                  key={t.id}
+                  className={statusFilter === t.id ? 'active' : ''}
+                  onClick={() => setStatusFilter(t.id)}
+                >
+                  {t.label}
+                  {count > 0 && (
+                    <span
+                      className="tx-tab-badge"
+                      aria-label={`${count} ${count === 1 ? 'order' : 'orders'}`}
+                    >
+                      {count > 99 ? '99+' : count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
 
           {errorMsg && <div className="tx-error-banner">{errorMsg}</div>}

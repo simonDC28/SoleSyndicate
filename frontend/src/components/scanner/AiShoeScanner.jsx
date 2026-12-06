@@ -675,6 +675,8 @@ export default function AiShoeScanner() {
 
   // REFERENCES
   const fileInputRef = useRef(null);
+  // True only when a click began on the dark backdrop itself (not inside the scanner).
+  const backdropPressRef = useRef(false);
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const liveDetectInFlightRef = useRef(false);
@@ -957,7 +959,18 @@ export default function AiShoeScanner() {
       </button>
 
       {isOpen && (
-        <div className="ss-scan-backdrop" onClick={closeScanner}>
+        <div
+          className="ss-scan-backdrop"
+          onMouseDown={(e) => {
+            backdropPressRef.current = e.target === e.currentTarget;
+          }}
+          onClick={(e) => {
+            // Dragging and letting go outside the scanner must not close it.
+            const startedOnBackdrop = backdropPressRef.current;
+            backdropPressRef.current = false;
+            if (e.target === e.currentTarget && startedOnBackdrop) closeScanner();
+          }}
+        >
           <div
             className="ss-scan-modal"
             onClick={(e) => e.stopPropagation()}

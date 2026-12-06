@@ -829,6 +829,7 @@ export async function saveUserAccountToSupabase(userObj, accountState) {
     name: userObj.name || cleanEmail.split('@')[0],
     location: userObj.location || '',
     address: userObj.address || null,
+    phone: userObj.phone || '',
     role: userObj.role || 'Buyer & Seller',
     avatar: userObj.avatar || '',
     bio: userObj.bio || '',
@@ -844,9 +845,20 @@ export async function saveUserAccountToSupabase(userObj, accountState) {
     .from('user_profiles')
     .upsert([row], { onConflict: 'email' });
 
-  // The address column comes from migration 202612060001_profile_address.sql. Until that
-  // is run, save everything else instead of failing the whole profile.
-  if (error && /address/i.test(error.message || '')) {
+  // The address / phone columns come from later migrations. Until those are run, save
+  // everything else instead of failing the whole profile.
+  if (error && /phone/i.test(error.message || '')) {
+    const { phone: _skipPhone, ...rowWithoutPhone } = row;
+    ({ error } = await supabase
+      .from('user_profiles')
+      .upsert([rowWithoutPhone], { onConflict: 'email' }));
+    if (error && /address/i.test(error.message || '')) {
+      const { address: _skipAddress, ...rowNoPhoneNoAddress } = rowWithoutPhone;
+      ({ error } = await supabase
+        .from('user_profiles')
+        .upsert([rowNoPhoneNoAddress], { onConflict: 'email' }));
+    }
+  } else if (error && /address/i.test(error.message || '')) {
     const { address: _skipAddress, ...rowWithoutAddress } = row;
     ({ error } = await supabase
       .from('user_profiles')
@@ -856,4 +868,83 @@ export async function saveUserAccountToSupabase(userObj, accountState) {
   if (error) {
     console.error('Supabase profile save error:', error.message);
   }
+}
+
+// ---------- website feedback (shows in the reviews section) ----------
+export async function fetchSiteFeedbackFromSupabase() {
+  if (!supabase) return [];
+  const { data, error } = await supabase
+    .from('site_feedback')
+    .select('id, author_name, rating, message, created_at')
+    .order('created_at', { ascending: false })
+    .limit(30);
+  if (error) throw new Error(error.message);
+  return data || [];
+}
+
+export async function saveSiteFeedbackToSupabase({ name, email, rating, message }) {
+  if (!supabase) {
+    throw new Error('Supabase is not set up, so feedback can not be saved.');
+  }
+  const { error } = await supabase.from('site_feedback').insert([
+    {
+      author_name: String(name || '').slice(0, 60),
+      author_email: email || null,
+      rating,
+      message
+    }
+  ]);
+  if (error) {
+    if (/site_feedback|schema cache|does not exist/i.test(error.message || '')) {
+      throw new Error(
+        'Feedback is not set up in Supabase yet. Run supabase/migrations/202612080001_site_feedback.sql in the SQL Editor, then try again.'
+      );
+    }
+    throw new Error(error.message);
+  }
+} 
+
+// ---------- seller reviews (shown on the seller's profile for everyone) ----------
+export async function fetchSellerReviewsFromSupabase() {
+  if (!supabase) return [];
+  const { data, error } = await supabase
+    .from('seller_reviews')
+    .select('id, seller_name, seller_email, reviewer_name, rating, comment, shoe_title, verified_purchase, created_at')
+    .order('created_at', { ascending: false })
+    .limit(500);
+  if (error) throw new Error(error.message);
+  return data || [];
+}
+
+export async function saveSellerReviewToSupabase({
+  sellerName,
+  sellerEmail,
+  reviewerName,
+  reviewerEmail,
+  rating,
+  comment,
+  shoeTitle,
+  verifiedPurchase
+}) {
+  if (!supabase) return;
+  const { error } = await supabase.rpc('submit_seller_review', {
+    p_seller_name: sellerName,
+    p_reviewer_name: reviewerName,
+    p_reviewer_email: reviewerEmail,
+    p_rating: rating,
+    p_comment: comment || '',
+    p_shoe_title: shoeTitle || null,
+    p_verified: Boolean(verifiedPurchase),
+    p_seller_email: sellerEmail || null
+  });
+  if (error) throw new Error(error.message);
+}
+
+export async function deleteSellerReviewFromSupabase(reviewerEmail, sellerName) {
+  if (!supabase) return;
+  const { error } = await supabase.rpc('delete_seller_review', {
+    p_reviewer_email: reviewerEmail,
+    p_seller_name: sellerName
+  });
+  if (error) throw new Error(error.message);
 }
