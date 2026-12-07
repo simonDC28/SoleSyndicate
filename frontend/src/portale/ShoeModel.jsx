@@ -15,6 +15,7 @@ const defaultVisible = (stage) => getComputedStyle(stage).visibility !== 'hidden
  * fit        share of the canvas width the shoe's silhouette fills
  * sway       idle left/right sway in radians (0 = none)
  * shadow     draw a soft contact shadow under the sole
+ * envIntensity  strength of the image-based light (1 = default; lower for bright white shoes)
  * isVisible  (stageEl) => boolean, so hidden screens do not burn frames
  */
 export default function ShoeModel({
@@ -28,6 +29,7 @@ export default function ShoeModel({
   fit = 0.86,
   sway = 0.32,
   shadow = true,
+  envIntensity = 1,
   isVisible = defaultVisible
 }) {
   const stageRef = useRef(null);
@@ -61,6 +63,7 @@ export default function ShoeModel({
         const pmrem = new THREE.PMREMGenerator(renderer);
         const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
         scene.environment = envTex;
+        scene.environmentIntensity = envIntensity;
 
         const key = new THREE.DirectionalLight(0xffffff, 0.55);
         key.position.set(-2.5, 3.5, 3);

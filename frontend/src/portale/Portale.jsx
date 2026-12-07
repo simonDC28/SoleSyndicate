@@ -212,12 +212,8 @@ export default function Portale({ onTheme, onShop, onSell, onMore }) {
         };
         reveal = gsap.timeline({ paused: true });
         reveal.to(r('card'), { opacity: 1, duration: 0.5, ease: 'power1.out' }, 0);
-        reveal.fromTo(
-          r('float'),
-          { rotationY: -70, rotation: 18, scale: 0.75, filter: 'blur(16px) brightness(1.6)' },
-          { rotationY: 0, rotation: 0, scale: 1, filter: 'blur(0px) brightness(1)', duration: 1.4, ease: 'power3.out', clearProps: 'filter' },
-          0
-        );
+        // a gentle settle (no spin or blur: the stage is the whole screen now)
+        reveal.fromTo(r('float'), { scale: 0.94 }, { scale: 1, duration: 1.2, ease: 'power3.out', clearProps: 'transform' }, 0);
         reveal.set(r('line1'), { opacity: 1 }, 0.15);
         reveal.fromTo(wordsOf(r('line1')), wordTween.from, wordTween.to, 0.15);
         reveal.set(r('line2'), { opacity: 1 }, 0.3);
@@ -227,23 +223,6 @@ export default function Portale({ onTheme, onShop, onSell, onMore }) {
         b(r('text'), 0.65);
         b(r('button'), 0.75);
         b(r('scroll'), 0.9);
-
-        // Card floats, and tilts towards the pointer.
-        const img = r('tilt');
-        gsap.set(img, { transformPerspective: 1200 });
-        gsap.fromTo(
-          img,
-          { yPercent: 0.75, rotation: -0.75 },
-          { yPercent: -0.75, rotation: 0.75, duration: 3.2, ease: 'sine.inOut', yoyo: true, repeat: -1 }
-        );
-        const rx = gsap.quickTo(img, 'rotationY', { duration: 0.8, ease: 'power2.out' });
-        const ry = gsap.quickTo(img, 'rotationX', { duration: 0.8, ease: 'power2.out' });
-        const onMove = (e) => {
-          rx((e.clientX / innerWidth - 0.5) * 2 * 8);
-          ry(-(e.clientY / innerHeight - 0.5) * 2 * 6);
-        };
-        window.addEventListener('pointermove', onMove);
-        self.add(() => () => window.removeEventListener('pointermove', onMove));
       }
 
       // ---- M3: scroll-driven progress ----
