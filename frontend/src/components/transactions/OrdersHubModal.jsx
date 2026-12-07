@@ -85,6 +85,7 @@ export default function OrdersHubModal({
   onOrderReceipt,
   onOrderCancelled,
   onClose,
+  embedded = false, // true = drawn inside the Profile instead of its own pop-up
 }) {
   const [role, setRole] = useState(initialTab);
   const [statusFilter, setStatusFilter] = useState('ALL');
@@ -289,12 +290,20 @@ export default function OrdersHubModal({
   );
 
   return (
-    <div className="tx-overlay" {...backdropClose(onClose)}>
-      <div className="tx-hub" onClick={(e) => e.stopPropagation()}>
-        <div className="tx-header">
-          <h2>Orders Hub</h2>
-          <button className="tx-close" onClick={onClose}>✕</button>
-        </div>
+    <div
+      className={embedded ? 'tx-embedded' : 'tx-overlay'}
+      {...(embedded ? {} : backdropClose(onClose))}
+    >
+      <div
+        className={embedded ? 'tx-hub-embedded' : 'tx-hub'}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {!embedded && (
+          <div className="tx-header">
+            <h2>Orders Hub</h2>
+            <button className="tx-close" onClick={onClose}>✕</button>
+          </div>
+        )}
 
         <div className="tx-body">
           <label className="tx-mode-select">

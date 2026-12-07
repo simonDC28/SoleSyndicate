@@ -2318,11 +2318,12 @@ function PurchaseReviewModal({ targets, onSubmitReview, onClose }) {
 function AccountHubModal({
   user,
   userListings,
-  orders,
+  initialTab = 'profile',
+  ordersPanel = null,
+  orders = [],
   favoritesCount,
   sellerReviewsMap,
   allBuyerReviews = [],
-  onRateOrder,
   onClose,
   onUpdateProfile,
   onDeleteListing,
@@ -2330,7 +2331,7 @@ function AccountHubModal({
   onOpenSellModal,
   onSignOut
 }) {
-  const [activeTab, setActiveTab] = useState('profile');
+  const [activeTab, setActiveTab] = useState(initialTab);
   const [nameDraft, setNameDraft] = useState(user.name || '');
   const [locationDraft, setLocationDraft] = useState(user.location || '');
   // The address chosen at sign-up, ready to edit.
@@ -2478,7 +2479,15 @@ function AccountHubModal({
               <strong>{userListings.length}</strong>
               <span>Listings</span>
             </div>
-            <div className="profile-stat-box">
+            <div
+              className="profile-stat-box profile-stat-clickable"
+              role="button"
+              tabIndex={0}
+              onClick={() => setActiveTab('orders')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') setActiveTab('orders');
+              }}
+            >
               <strong>{orders.length}</strong>
               <span>Orders</span>
             </div>
@@ -2523,7 +2532,7 @@ function AccountHubModal({
             }`}
             onClick={() => setActiveTab('orders')}
           >
-            Order History ({orders.length})
+            My Orders &amp; Seller Center
           </button>
           <button
             type="button"
@@ -2757,46 +2766,7 @@ function AccountHubModal({
             </div>
           )}
 
-          {activeTab === 'orders' && (
-            <>
-              {orders.length === 0 ? (
-                <div className="profile-empty-box">
-                  <p>No orders placed under {user.email} yet.</p>
-                </div>
-              ) : (
-                <div className="profile-items-list">
-                  {orders.map((order) => (
-                    <div key={order.id} className="profile-order-card">
-                      <div className="profile-order-top">
-                        <strong>Order #{order.id}</strong>
-                        <strong>₱{order.total}</strong>
-                      </div>
-                      <div className="profile-order-meta">
-                        <span>{order.date}</span>
-                        <span>• Delivered to {user.name}</span>
-                      </div>
-                      <div className="profile-order-items">
-                        {order.items.map((it, i) => (
-                          <span key={i} className="profile-order-chip">
-                            {it.qty}× {it.name} ({it.selectedOption})
-                          </span>
-                        ))}
-                      </div>
-                      {onRateOrder && (
-                        <button
-                          type="button"
-                          className="pr-rate-btn"
-                          onClick={() => onRateOrder(order)}
-                        >
-                          ★ Review seller (optional)
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </>
-          )}
+          {activeTab === 'orders' && ordersPanel}
         </div>
       </div>
     </div>
@@ -2900,8 +2870,8 @@ export default function App() {
   const [cartCheckoutItems, setCartCheckoutItems] = useState(null);
   const [cartReviewItems, setCartReviewItems] = useState([]);
   // After the review popup, open My Orders if the buyer tapped "View My Orders".
-  const [hubAfterReview, setHubAfterReview] = useState(false);
-  const [ordersHubTab, setOrdersHubTab] = useState(null);
+  // Which tab the Profile opens on (Orders live inside the Profile).
+  const [accountHubTab, setAccountHubTab] = useState('profile');
   const [pendingBagItem, setPendingBagItem] = useState(null);
   const [bagToast, setBagToast] = useState('');
   const [activeNav, setActiveNav] = useState('Home');
@@ -3782,8 +3752,6 @@ export default function App() {
     setShowAccountHub(false);
     setShowSellModal(false);
     setShowCart(false);
-    setOrdersHubTab(null);
-
     try {
       localStorage.removeItem(STORAGE_SESSION_KEY);
     } catch {
@@ -4228,8 +4196,6 @@ export default function App() {
             }
           ];
       if (targets.length > 0) {
-        setHubAfterReview(true);
-        setOrdersHubTab(null);
         setPurchaseReviewTargets(targets);
       }
     }
@@ -5729,7 +5695,10 @@ export default function App() {
             <button
               type="button"
               className="auth-user-pill"
-              onClick={() => setShowAccountHub(true)}
+              onClick={() => {
+                setAccountHubTab('profile');
+                setShowAccountHub(true);
+              }}
               aria-label={`Account: ${currentUser.name}`}
               title={`Signed in as ${currentUser.email}`}
             >
@@ -8233,15 +8202,25 @@ export default function App() {
           userListings={userListings.filter((item) =>
             isListingOwner(item, currentUser)
           )}
+          initialTab={accountHubTab}
           orders={orders}
+          ordersPanel={
+            <OrdersHubModal
+              embedded
+              userId={currentUser.id || ''}
+              orderDecisions={buildOrderDecisions(chatThreads)}
+              chatOrders={buildSellerChatOrders(chatThreads, currentUser.email)}
+              onChatOrderDelivery={postOrderDelivery}
+              deliveryStates={buildOrderDeliveryStates(chatThreads)}
+              deliveryTimes={buildOrderDeliveryTimes(chatThreads)}
+              onOrderReceipt={postOrderReceipt}
+              onOrderCancelled={returnStockForCancelledOrder}
+              onClose={() => setShowAccountHub(false)}
+            />
+          }
           favoritesCount={favorites.length}
           sellerReviewsMap={sellerReviewsMap}
           allBuyerReviews={allBuyerReviews}
-          onRateOrder={(order) =>
-            setPurchaseReviewTargets(
-              getPurchaseReviewTargets(order.items, currentUser)
-            )
-          }
           onClose={() => setShowAccountHub(false)}
           onUpdateProfile={handleUpdateUserProfile}
           onDeleteListing={handleDeleteUserListing}
@@ -8256,13 +8235,7 @@ export default function App() {
         <PurchaseReviewModal
           targets={purchaseReviewTargets}
           onSubmitReview={handleSubmitReview}
-          onClose={() => {
-            setPurchaseReviewTargets([]);
-            if (hubAfterReview) {
-              setHubAfterReview(false);
-              setOrdersHubTab('BUYER');
-            }
-          }}
+          onClose={() => setPurchaseReviewTargets([])}
         />
       )}
 
@@ -8367,8 +8340,9 @@ export default function App() {
           onOrderComplete={() => {
             closeCheckoutSheet();
             if (!currentUser) return;
-            // Straight to My Orders (no review pop-up in between).
-            setOrdersHubTab('BUYER');
+            // Straight to My Orders, which now lives in the Profile.
+            setAccountHubTab('orders');
+            setShowAccountHub(true);
           }}
         />
       )}
@@ -8475,48 +8449,28 @@ export default function App() {
         </div>
       )}
 
-      {currentUser && ordersHubTab && (
-        <OrdersHubModal
-          initialTab={ordersHubTab}
-          userId={currentUser.id || ''}
-          orderDecisions={buildOrderDecisions(chatThreads)}
-          chatOrders={buildSellerChatOrders(chatThreads, currentUser.email)}
-          onChatOrderDelivery={postOrderDelivery}
-          deliveryStates={buildOrderDeliveryStates(chatThreads)}
-          deliveryTimes={buildOrderDeliveryTimes(chatThreads)}
-          onOrderReceipt={postOrderReceipt}
-          onOrderCancelled={returnStockForCancelledOrder}
-          onClose={() => setOrdersHubTab(null)}
-        />
-      )}
-
       {currentUser &&
         !checkoutProduct &&
         !quickViewProduct &&
         !showCart &&
         !pendingBagItem &&
+        !showAccountHub &&
         !isChatDrawerOpen && (
         <button
           type="button"
           className="floating-circle-btn"
-          aria-label="My Orders / Seller Center"
-          title="My Orders / Seller Center"
-          onClick={() => setOrdersHubTab('BUYER')}
+          aria-label={
+            totalUnreadChats > 0 ? `Chat (${totalUnreadChats} unread)` : 'Chat'
+          }
+          title="Chat"
+          onClick={openMessagesInbox}
         >
-          <svg
-            viewBox="0 0 24 24"
-            width="26"
-            height="26"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M6 3.5h12v17l-2.5-1.4L12 20.5l-3.5-1.4L6 20.5v-17Z" />
-            <path d="M9 8h6m-6 4h6m-6 4h3" />
-          </svg>
+          <Message2 solid color="#111111" size={26} />
+          {totalUnreadChats > 0 && (
+            <span className="inbox-pill-count">
+              {totalUnreadChats > 9 ? '9+' : totalUnreadChats}
+            </span>
+          )}
         </button>
       )}
     </div>

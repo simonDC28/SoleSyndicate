@@ -695,3 +695,14 @@
   padding: 8px 12px;
 }
 .tx-confirm-box > span { flex: 1 1 220px; text-align: left; }
+/* Orders Hub shown inside the Profile (no pop-up frame of its own) */
+.tx-embedded {
+  width: 100%;
+}
+.tx-embedded .tx-hub-embedded {
+  display: block;
+}
+.tx-embedded .tx-body {
+  overflow: visible;
+  padding: 4px 0 12px;
+}
