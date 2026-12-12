@@ -688,7 +688,15 @@ export const INITIAL_SELLER_REVIEWS = {
 
 export function getSellerRatingSummary(sellerObj, sellerReviewsMap = INITIAL_SELLER_REVIEWS) {
   const sellerName = sellerObj?.name || 'Verified Seller';
-  const userReviews = sellerReviewsMap[sellerName] || [];
+  // Match the seller's name ignoring capitals and extra spaces ("Asd" = "asd ").
+  const wanted = String(sellerName).trim().toLowerCase();
+  const matchedKey =
+    sellerName in sellerReviewsMap
+      ? sellerName
+      : Object.keys(sellerReviewsMap).find(
+          (k) => k.trim().toLowerCase() === wanted
+        );
+  const userReviews = (matchedKey && sellerReviewsMap[matchedKey]) || [];
   const baseRating = Number(sellerObj?.rating || 0);
   const baseCount = Number(sellerObj?.reviewsCount || 0);
 

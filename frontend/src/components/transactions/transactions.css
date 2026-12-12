@@ -299,6 +299,21 @@
   border-radius: 8px; padding: 9px 14px; font-weight: 600; cursor: pointer;
 }
 
+.tx-remove-btn {
+  margin-left: auto;
+  align-self: flex-start;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tx-remove-btn:hover { background: #fee2e2; }
+.tx-remove-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .tx-error-inline { color: #b91c1c; font-size: 0.8rem; margin: 8px 0 0; }
 .tx-error-banner {
   flex: 0 0 auto;
@@ -407,6 +422,13 @@
   font-size: 0.82rem;
   font-weight: 700;
 }
+.tx-view-title {
+  flex: 0 0 auto;
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 800;
+  color: var(--tx-text);
+}
 .tx-mode-select select {
   min-width: 190px;
   padding: 9px 34px 9px 12px;
@@ -435,11 +457,34 @@
   flex: 0 0 auto;
   gap: 6px;
   overflow-x: auto;
-  padding-bottom: 4px;
+  /* top/right room so the number badges are not clipped */
+  padding: 9px 9px 4px 0;
 }
 .tx-tabs button {
+  position: relative;
   background: var(--tx-bg); border: 1px solid var(--tx-border); color: var(--tx-muted);
   padding: 6px 12px; border-radius: 999px; font-size: 0.8rem; cursor: pointer; white-space: nowrap;
+}
+/* Round black number badge on the tab's top-right corner */
+.tx-tab-badge {
+  position: absolute;
+  top: -7px;
+  right: -5px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: #111;
+  color: #fff;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1;
+  border: 2px solid #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
 }
 .tx-tabs button.active { background: var(--tx-accent); color: var(--tx-text); border-color: #eab308; font-weight: 700; }
 
@@ -590,5 +635,862 @@
 
   .tx-confirmation-total {
     font-size: 0.88rem;
+  }
+}
+/* "Was it delivered?" prompt */
+.tx-receive-q {
+  align-self: center;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: #52525b;
+  margin-right: 4px;
+}
+
+.tx-cancel-reason {
+  margin: 2px 0 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #b91c1c;
+}
+
+.tx-order-dates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 2px 0 10px;
+  font-size: 12.5px;
+  color: #64748b;
+}
+
+/* Remove an order from my list / clear the list */
+.tx-clear-row { display: flex; justify-content: flex-end; margin-bottom: 8px; }
+.tx-remove-row { display: flex; justify-content: flex-end; margin-top: 8px; }
+.tx-btn-remove {
+  background: transparent;
+  border: 1px solid #fecdd3;
+  color: #e11d48;
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.tx-btn-remove:hover { background: #fff1f2; }
+.tx-btn-remove:disabled { opacity: 0.5; cursor: not-allowed; }
+.tx-btn-confirm-remove {
+  background: #e11d48;
+  border: 0;
+  color: #fff;
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.tx-btn-confirm-remove:hover { background: #be123c; }
+.tx-confirm-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  font-size: 12.5px;
+  color: #475569;
+  background: #fff1f2;
+  border: 1px solid #fecdd3;
+  border-radius: 12px;
+  padding: 8px 12px;
+}
+.tx-confirm-box > span { flex: 1 1 220px; text-align: left; }
+/* Orders Hub shown inside the Profile (no pop-up frame of its own) */
+.tx-embedded {
+  width: 100%;
+}
+.tx-embedded .tx-hub-embedded {
+  display: block;
+}
+.tx-embedded .tx-body {
+  overflow: visible;
+  padding: 4px 0 12px;
+}
+
+/* An order the seller has not accepted or declined yet */
+.tx-pending-note {
+  margin: 4px 0 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+/* ---------- Order card (clean layout) ---------- */
+.tx-order-card {
+  gap: 0;
+  padding: 22px 24px;
+  border-radius: 24px;
+  background: #ffffff;
+  box-shadow: 0 10px 28px rgba(17, 17, 17, 0.06);
+}
+
+.tx-icon {
+  flex-shrink: 0;
+}
+
+.tx-order-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.tx-order-id {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.tx-order-id strong {
+  font-size: 1.2rem;
+  font-weight: 800;
+}
+
+.tx-pay-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: #f1f2f4;
+  color: #4b5563;
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.tx-status {
+  padding: 7px 14px;
+  font-size: 0.78rem;
+}
+
+.tx-order-dates {
+  margin: 10px 0 0;
+  padding-bottom: 18px;
+  font-size: 0.95rem;
+  color: #64748b;
+}
+
+.tx-date-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tx-product-row {
+  gap: 18px;
+  margin: 0;
+  padding: 18px 0;
+  border-top: 1px solid #e8eaee;
+  border-bottom: 1px solid #e8eaee;
+}
+
+.tx-thumb-tile {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 84px;
+  height: 84px;
+  padding: 8px;
+  border-radius: 20px;
+  background: #f3f4f6;
+  color: #9ca3af;
+}
+
+.tx-thumb-tile img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  mix-blend-mode: multiply;
+}
+
+.tx-product-info h4 {
+  margin: 0 0 6px;
+  font-size: 1.2rem;
+  font-weight: 800;
+}
+
+.tx-order-price strong {
+  font-size: 1.3rem;
+  font-weight: 800;
+}
+
+.tx-order-actions {
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 0;
+  padding-top: 16px;
+}
+
+.tx-order-actions .tx-btn-group {
+  align-items: center;
+  justify-content: flex-end;
+  margin-left: auto;
+}
+
+.tx-timeline-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0;
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.tx-timeline-toggle .tx-icon:last-child {
+  transition: transform 0.2s ease;
+}
+
+.tx-timeline-toggle.open .tx-icon:last-child {
+  transform: rotate(180deg);
+}
+
+.tx-order-actions .tx-btn-ghost,
+.tx-order-actions .tx-btn-remove {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 18px;
+  border-radius: 999px;
+  font-size: 0.95rem;
+  font-weight: 700;
+}
+
+.tx-order-actions .tx-btn-ghost {
+  border: 1.5px solid #111111;
+  background: #ffffff;
+  color: #111111;
+}
+
+.tx-order-actions .tx-btn-remove {
+  border: 1.5px solid #fca5a5;
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.tx-order-actions .tx-btn-remove:hover {
+  background: #fee2e2;
+}
+
+.tx-order-card .tx-confirm-box {
+  margin-top: 14px;
+}
+
+@media (max-width: 600px) {
+  .tx-order-card {
+    padding: 18px 16px;
+  }
+
+  .tx-order-id strong {
+    font-size: 1.05rem;
+  }
+
+  .tx-thumb-tile {
+    width: 64px;
+    height: 64px;
+  }
+
+  .tx-product-row {
+    gap: 12px;
+  }
+
+  .tx-order-actions .tx-btn-group {
+    margin-left: 0;
+  }
+}
+
+/* ---------- Order card: organized actions ---------- */
+/* Timeline link on its own row, answer buttons on the row below. */
+.tx-order-actions {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 14px;
+  padding-top: 16px;
+}
+
+.tx-timeline-toggle {
+  align-self: flex-start;
+  font-size: 0.95rem;
+}
+
+.tx-order-actions .tx-btn-group {
+  width: 100%;
+  margin-left: 0;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px dashed #e5e7eb;
+}
+
+/* The question sits on the left, the buttons on the right. */
+.tx-order-actions .tx-receive-q {
+  margin: 0 auto 0 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: #475569;
+}
+
+/* Every button on this row: same height, same pill shape. */
+.tx-order-actions .tx-btn-ghost,
+.tx-order-actions .tx-btn-primary,
+.tx-order-actions .tx-btn-remove,
+.tx-order-actions .tx-btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 42px;
+  padding: 0 20px;
+  border-radius: 999px;
+  font-size: 0.9rem;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  box-shadow: none;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.tx-order-actions .tx-btn-ghost {
+  border: 1.5px solid #d4d4d8;
+  background: #ffffff;
+  color: #111111;
+}
+.tx-order-actions .tx-btn-ghost:hover:not(:disabled) {
+  border-color: #111111;
+  background: #fafafa;
+}
+
+.tx-order-actions .tx-btn-primary {
+  border: 1.5px solid transparent;
+  background: var(--tx-accent);
+  color: var(--tx-text);
+}
+.tx-order-actions .tx-btn-primary:not(:disabled):hover {
+  background: #eab308;
+  transform: none;
+}
+
+/* Remove is the quiet one: no fill until hovered, set apart from the answers. */
+.tx-order-actions .tx-btn-remove {
+  margin-left: 6px;
+  border: 1.5px solid #fecaca;
+  background: #ffffff;
+  color: #b91c1c;
+}
+.tx-order-actions .tx-btn-remove:hover:not(:disabled) {
+  background: #fef2f2;
+  border-color: #fca5a5;
+}
+
+.tx-order-actions button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Product row: price lines up with the title, net payout stays small and green. */
+.tx-product-row {
+  align-items: center;
+}
+.tx-order-price {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  white-space: nowrap;
+}
+.tx-order-price small {
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+@media (max-width: 600px) {
+  .tx-order-actions .tx-btn-group {
+    justify-content: stretch;
+  }
+  .tx-order-actions .tx-receive-q {
+    flex: 0 0 100%;
+    margin: 0 0 2px;
+  }
+  .tx-order-actions .tx-btn-ghost,
+  .tx-order-actions .tx-btn-primary,
+  .tx-order-actions .tx-btn-remove {
+    flex: 1 1 calc(50% - 10px);
+    margin-left: 0;
+    padding: 0 12px;
+  }
+  .tx-order-actions .tx-btn-remove {
+    flex-basis: 100%;
+  }
+}
+
+
+/* =========================================================
+   Order card v2: header, product row, progress steps, actions
+   ========================================================= */
+.tx-order-card {
+  padding: 22px 26px;
+  border-radius: 28px;
+  gap: 0;
+}
+
+/* ---- header: bag + id | payment chip ........ status ---- */
+.tx-oc-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px 18px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid #e8eaee;
+}
+.tx-oc-id {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+.tx-oc-bag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  background: #fff0b3;
+  color: #111111;
+}
+.tx-oc-id-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.tx-oc-id-text strong {
+  font-size: 1.15rem;
+  font-weight: 800;
+  color: #111111;
+  overflow-wrap: anywhere;
+}
+.tx-oc-created {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.88rem;
+  color: #64748b;
+}
+.tx-oc-sep {
+  width: 1px;
+  align-self: stretch;
+  min-height: 40px;
+  background: #e5e7eb;
+}
+.tx-oc-sep.tall {
+  min-height: 70px;
+}
+
+.tx-oc-head .tx-pay-chip {
+  gap: 8px;
+  padding: 10px 18px;
+  font-size: 0.82rem;
+  font-weight: 800;
+}
+.tx-oc-head .tx-pay-chip.pending {
+  background: #feefc3;
+  color: #1f2937;
+}
+.tx-oc-head .tx-pay-chip.paid {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.tx-oc-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+  padding: 12px 20px;
+  font-size: 0.95rem;
+  font-weight: 800;
+}
+
+.tx-order-card .tx-order-dates {
+  margin: 0;
+  padding: 10px 0 0;
+  font-size: 0.85rem;
+}
+
+/* ---- product row ---- */
+.tx-order-card .tx-product-row {
+  gap: 20px;
+  padding: 20px 0;
+  border-top: none;
+  border-bottom: 1px solid #e8eaee;
+}
+.tx-order-card .tx-thumb-tile {
+  width: 96px;
+  height: 96px;
+  border-radius: 22px;
+}
+.tx-order-card .tx-product-info {
+  min-width: 0;
+}
+.tx-order-card .tx-product-info h4 {
+  font-size: 1.35rem;
+  overflow-wrap: anywhere;
+}
+.tx-order-card .tx-order-price {
+  align-items: flex-end;
+}
+.tx-order-card .tx-order-price strong {
+  font-size: 1.7rem;
+  letter-spacing: -0.01em;
+}
+.tx-oc-chip {
+  display: inline-flex !important;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: #e8f8ec;
+  color: #15803d !important;
+  font-size: 0.82rem !important;
+  font-weight: 700;
+}
+
+/* ---- audit timeline + progress steps ---- */
+.tx-oc-track {
+  padding: 16px 0 6px;
+}
+.tx-oc-track .tx-timeline-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 1.02rem;
+  font-weight: 800;
+  color: #111111;
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+.tx-oc-clock {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: #f3f4f6;
+}
+
+.tx-steps {
+  list-style: none;
+  margin: 16px 0 6px;
+  padding: 0;
+  display: flex;
+  align-items: flex-start;
+}
+.tx-step {
+  position: relative;
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  text-align: center;
+}
+/* connecting line to the next step */
+.tx-step:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  top: 21px;
+  left: calc(50% + 30px);
+  right: calc(-50% + 30px);
+  height: 2px;
+  background: #d1d5db;
+}
+.tx-step.done:not(:last-child)::after {
+  background: #22c55e;
+}
+.tx-step-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: #f3f4f6;
+  color: #374151;
+}
+.tx-step.done .tx-step-dot {
+  background: #dcfce7;
+  color: #15803d;
+}
+.tx-step.current .tx-step-dot {
+  background: #fde68a;
+  color: #111111;
+  box-shadow: 0 0 0 4px rgba(250, 204, 21, 0.25);
+}
+.tx-step.bad .tx-step-dot {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+.tx-step-label {
+  margin-top: 4px;
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: #111111;
+}
+.tx-step-sub {
+  font-size: 0.8rem;
+  color: #6b7280;
+}
+.tx-step.pending .tx-step-label {
+  color: #6b7280;
+}
+.tx-step.bad .tx-step-sub {
+  color: #b91c1c;
+}
+
+.tx-oc-track .tx-timeline {
+  margin-top: 14px;
+}
+
+/* ---- actions: everything right-aligned, same pill size ---- */
+.tx-order-actions {
+  padding-top: 10px;
+}
+.tx-order-actions .tx-btn-group {
+  padding-top: 0;
+  border-top: none;
+  justify-content: flex-end;
+}
+.tx-order-actions .tx-btn-primary {
+  padding: 0 26px;
+}
+.tx-order-actions .tx-btn-ghost {
+  border-color: #111111;
+}
+
+@media (max-width: 720px) {
+  .tx-order-card {
+    padding: 18px 16px;
+    border-radius: 22px;
+  }
+  .tx-oc-sep {
+    display: none;
+  }
+  .tx-oc-status {
+    margin-left: 0;
+  }
+  .tx-oc-bag {
+    width: 46px;
+    height: 46px;
+  }
+  .tx-order-card .tx-product-row {
+    flex-wrap: wrap;
+  }
+  .tx-order-card .tx-thumb-tile {
+    width: 72px;
+    height: 72px;
+  }
+  .tx-order-card .tx-order-price {
+    flex: 0 0 100%;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+  .tx-order-card .tx-order-price strong {
+    font-size: 1.4rem;
+  }
+  .tx-step:not(:last-child)::after {
+    left: calc(50% + 24px);
+    right: calc(-50% + 24px);
+  }
+  .tx-step-dot {
+    width: 38px;
+    height: 38px;
+  }
+  .tx-step:not(:last-child)::after {
+    top: 18px;
+  }
+  .tx-step-label {
+    font-size: 0.78rem;
+  }
+  .tx-step-sub {
+    font-size: 0.7rem;
+  }
+}
+
+
+/* =========================================================
+   Order card: compact size (overrides the sizes above)
+   ========================================================= */
+.tx-order-card {
+  padding: 14px 18px;
+  border-radius: 20px;
+}
+
+.tx-oc-head {
+  gap: 8px 12px;
+  padding-bottom: 12px;
+}
+.tx-oc-id { gap: 10px; }
+.tx-oc-bag { width: 38px; height: 38px; }
+.tx-oc-bag .tx-icon { width: 20px; height: 20px; }
+.tx-oc-id-text { gap: 2px; }
+.tx-oc-id-text strong { font-size: 0.98rem; }
+.tx-oc-created { font-size: 0.76rem; gap: 6px; }
+.tx-oc-sep { min-height: 28px; }
+.tx-oc-sep.tall { min-height: 48px; }
+.tx-oc-head .tx-pay-chip {
+  padding: 6px 12px;
+  font-size: 0.7rem;
+  gap: 6px;
+}
+.tx-oc-status {
+  padding: 7px 14px;
+  font-size: 0.8rem;
+  gap: 7px;
+}
+.tx-oc-status .tx-icon { width: 15px; height: 15px; }
+
+.tx-order-card .tx-order-dates { padding-top: 6px; font-size: 0.78rem; }
+
+.tx-order-card .tx-product-row {
+  gap: 14px;
+  padding: 12px 0;
+}
+.tx-order-card .tx-thumb-tile {
+  width: 62px;
+  height: 62px;
+  padding: 6px;
+  border-radius: 16px;
+}
+.tx-order-card .tx-product-info h4 {
+  margin-bottom: 3px;
+  font-size: 1.05rem;
+}
+.tx-order-card .tx-product-info .tx-muted { font-size: 0.78rem; }
+.tx-order-card .tx-order-price strong { font-size: 1.3rem; }
+.tx-oc-chip {
+  padding: 3px 10px;
+  font-size: 0.72rem !important;
+}
+
+.tx-oc-track { padding: 10px 0 2px; }
+.tx-oc-track .tx-timeline-toggle {
+  gap: 8px;
+  font-size: 0.86rem;
+}
+.tx-oc-clock { width: 30px; height: 30px; }
+.tx-oc-clock .tx-icon { width: 17px; height: 17px; }
+
+.tx-steps { margin: 10px 0 2px; }
+.tx-step { gap: 2px; }
+.tx-step-dot { width: 32px; height: 32px; }
+.tx-step-dot .tx-icon { width: 16px; height: 16px; }
+.tx-step:not(:last-child)::after {
+  top: 15px;
+  left: calc(50% + 22px);
+  right: calc(-50% + 22px);
+}
+.tx-step-label {
+  margin-top: 2px;
+  font-size: 0.8rem;
+}
+.tx-step-sub { font-size: 0.7rem; }
+.tx-step.current .tx-step-dot { box-shadow: 0 0 0 3px rgba(250, 204, 21, 0.25); }
+
+.tx-order-actions { padding-top: 6px; }
+.tx-order-actions .tx-btn-group { gap: 8px; }
+.tx-order-actions .tx-btn-ghost,
+.tx-order-actions .tx-btn-primary,
+.tx-order-actions .tx-btn-remove,
+.tx-order-actions .tx-btn-danger {
+  min-height: 34px;
+  padding: 0 14px;
+  font-size: 0.8rem;
+  gap: 6px;
+}
+.tx-order-actions .tx-btn-primary { padding: 0 18px; }
+.tx-order-actions .tx-receive-q { font-size: 0.8rem; }
+.tx-order-actions .tx-btn-remove .tx-icon,
+.tx-order-actions .tx-btn-ghost .tx-icon { width: 14px; height: 14px; }
+
+@media (max-width: 720px) {
+  .tx-order-card { padding: 12px 12px; border-radius: 18px; }
+  .tx-order-card .tx-thumb-tile { width: 54px; height: 54px; }
+  .tx-order-card .tx-order-price strong { font-size: 1.15rem; }
+  .tx-step-dot { width: 30px; height: 30px; }
+  .tx-step:not(:last-child)::after { top: 14px; left: calc(50% + 20px); right: calc(-50% + 20px); }
+  .tx-step-label { font-size: 0.72rem; }
+  .tx-step-sub { font-size: 0.64rem; }
+}
+
+
+/* ---------- Orders view switch (My Orders / Seller Center) ---------- */
+.tx-view-switch {
+  display: inline-flex;
+  align-self: flex-start;
+  width: fit-content;
+  max-width: 100%;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 14px;
+  border-radius: 999px;
+  background: #f1f2f4;
+}
+.tx-view-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 0 18px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: #64748b;
+  font-size: 0.88rem;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.tx-view-btn:hover:not(.active) {
+  color: #111111;
+}
+.tx-view-btn.active {
+  background: #ffffff;
+  color: #111111;
+  box-shadow: 0 1px 4px rgba(17, 17, 17, 0.14);
+}
+.tx-view-btn:focus-visible {
+  outline: 2px solid #111111;
+  outline-offset: 2px;
+}
+
+@media (max-width: 480px) {
+  .tx-view-btn {
+    padding: 0 14px;
+    font-size: 0.82rem;
   }
 }

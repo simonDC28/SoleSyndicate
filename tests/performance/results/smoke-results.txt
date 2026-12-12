@@ -1,0 +1,98 @@
+﻿
+         /\      Grafana   /ΓÇ╛ΓÇ╛/  
+    /\  /  \     |\  __   /  /   
+   /  \/    \    | |/ /  /   ΓÇ╛ΓÇ╛\ 
+  /          \   |   (  |  (ΓÇ╛)  |
+ / __________ \  |_|\_\  \_____/ 
+
+
+     execution: local
+        script: C:\Users\simon\Downloads\SoleSyndicate\tests\performance\performance-test.js
+        output: -
+
+     scenarios: (100.00%) 1 scenario, 1 max VUs, 40s max duration (incl. graceful stop):
+              * default: 1 looping VUs for 10s (gracefulStop: 30s)
+
+
+running (01.0s), 1/1 VUs, 0 complete and 0 interrupted iterations
+default   [  10% ] 1 VUs  01.0s/10s
+
+running (02.0s), 1/1 VUs, 1 complete and 0 interrupted iterations
+default   [  20% ] 1 VUs  02.0s/10s
+
+running (03.0s), 1/1 VUs, 2 complete and 0 interrupted iterations
+default   [  30% ] 1 VUs  03.0s/10s
+
+running (04.0s), 1/1 VUs, 2 complete and 0 interrupted iterations
+default   [  40% ] 1 VUs  04.0s/10s
+
+running (05.0s), 1/1 VUs, 3 complete and 0 interrupted iterations
+default   [  50% ] 1 VUs  05.0s/10s
+
+running (06.0s), 1/1 VUs, 4 complete and 0 interrupted iterations
+default   [  60% ] 1 VUs  06.0s/10s
+
+running (07.0s), 1/1 VUs, 5 complete and 0 interrupted iterations
+default   [  70% ] 1 VUs  07.0s/10s
+
+running (08.0s), 1/1 VUs, 6 complete and 0 interrupted iterations
+default   [  80% ] 1 VUs  08.0s/10s
+
+running (09.0s), 1/1 VUs, 6 complete and 0 interrupted iterations
+default   [  90% ] 1 VUs  09.0s/10s
+
+running (10.0s), 1/1 VUs, 7 complete and 0 interrupted iterations
+default   [ 100% ] 1 VUs  10s
+
+
+  Γûê THRESHOLDS 
+
+    checks
+    Γ£ô 'rate>0.99' rate=100.00%
+
+    http_req_duration
+    Γ£ô 'avg<1000' avg=259.06ms
+    Γ£ô 'p(95)<2000' p(95)=270.69ms
+
+    http_req_failed
+    Γ£ô 'rate<0.01' rate=0.00%
+    Γ£ô 'rate<0.10' rate=0.00%
+
+
+  Γûê TOTAL RESULTS 
+
+    checks_total.......: 40      3.84579/s
+    checks_succeeded...: 100.00% 40 out of 40
+    checks_failed......: 0.00%   0 out of 40
+
+    Γ£ô HTTP status is 200
+    Γ£ô Response is a JSON array
+    Γ£ô Every listing has id, brand and name
+    Γ£ô Every price is a valid non-negative number
+    Γ£ô Listings are newest first
+
+    CUSTOM
+    listings_rows_returned.........: avg=1        min=1        med=1        max=1        p(50)=1        p(90)=1        p(95)=1        p(99)=1       
+    listings_workflow_duration.....: avg=259.06ms min=238.14ms med=262.75ms max=271.52ms p(50)=262.75ms p(90)=269.87ms p(95)=270.69ms p(99)=271.35ms
+
+    HTTP
+    http_req_duration..............: avg=259.06ms min=238.14ms med=262.75ms max=271.52ms p(50)=262.75ms p(90)=269.87ms p(95)=270.69ms p(99)=271.35ms
+      { expected_response:true }...: avg=259.06ms min=238.14ms med=262.75ms max=271.52ms p(50)=262.75ms p(90)=269.87ms p(95)=270.69ms p(99)=271.35ms
+    http_req_failed................: 0.00%  0 out of 8
+    http_reqs......................: 8      0.769158/s
+
+    EXECUTION
+    iteration_duration.............: avg=1.3s     min=1.23s    med=1.26s    max=1.58s    p(50)=1.26s    p(90)=1.36s    p(95)=1.47s    p(99)=1.56s   
+    iterations.....................: 8      0.769158/s
+    vus............................: 1      min=1      max=1
+    vus_max........................: 1      min=1      max=1
+
+    NETWORK
+    data_received..................: 19 kB  1.8 kB/s
+    data_sent......................: 2.3 kB 219 B/s
+
+
+
+
+running (10.4s), 0/1 VUs, 8 complete and 0 interrupted iterations
+default Γ£ô [ 100% ] 1 VUs  10s

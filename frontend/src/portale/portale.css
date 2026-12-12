@@ -351,16 +351,18 @@ html[data-locked] {
   top: calc(406 * var(--u));
   transform: translateY(-50%);
 }
+/* the big SOLESYNDICATE behind the sneakers: clearly readable, still behind the shoe.
+   Change the number to tune it: 0.1 = barely there (the old look), 0.35 = soft, 0.5 = clear,
+   0.65 = bold. */
 .pt-ready-wordmark .pt-wordmark-svg {
-  opacity: 0.1;
+  opacity: var(--pt-wordmark-opacity, 0.5);
 }
 .pt-ready-card {
-  left: 50%;
-  top: calc(380 * var(--u));
-  width: calc(1100 * var(--u));
-  aspect-ratio: 16 / 9;
-  transform: translate(-50%, -50%);
-  perspective: 1200px;
+  /* fills the whole screen: the 3D stage inside it has no edges to cut a sneaker off */
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
   z-index: 1;
   pointer-events: none;
 }
@@ -588,10 +590,6 @@ html[data-locked] {
 
   .pt-ready-wordmark {
     top: calc(400 * var(--u));
-  }
-  .pt-ready-card {
-    top: calc(400 * var(--u));
-    width: calc(600 * var(--u));
   }
   .pt-h2-top {
     top: calc(167 * var(--u) - var(--pt-cap) * var(--pt-display-size));
@@ -852,6 +850,76 @@ html[data-custom-cursor] button {
 .pt-ready-stage .pt-shoe3d-canvas {
   pointer-events: auto;
 }
+/* wrapper the page animates (float + tilt); the shoe inside is swapped */
+.pt-ready-tilt {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+/* the photo shown while the 3D loads: sized like the 3D shoe, centred on the screen */
+.pt-ready-stage .pt-shoe3d-poster {
+  inset: auto;
+  left: 50%;
+  top: 50%;
+  width: calc(1100 * var(--u) * 0.72);
+  height: auto;
+  transform: translate(-50%, -50%);
+}
+/* sneaker switcher under the 3D shoe (inside the card, so it fades in with it) */
+.pt-shoe-switch {
+  position: absolute;
+  left: 50%;
+  top: calc(679 * var(--u));
+  transform: translateX(-50%);
+  display: flex;
+  gap: calc(8 * var(--u));
+  padding: calc(4 * var(--u));
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.06);
+  pointer-events: auto;
+  z-index: 3;
+  /* five sneakers: scroll sideways instead of overflowing the screen */
+  max-width: calc(100vw - 32px);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.pt-shoe-switch::-webkit-scrollbar {
+  display: none;
+}
+.pt-shoe-switch-btn {
+  all: unset;
+  box-sizing: border-box;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: calc(9 * var(--u)) calc(16 * var(--u));
+  border-radius: 999px;
+  font-size: max(12px, calc(14 * var(--u)));
+  line-height: 1;
+  color: var(--pt-ink);
+  transition: background 0.25s var(--pt-ease), color 0.25s var(--pt-ease);
+}
+.pt-shoe-switch-btn:hover {
+  background: rgba(0, 0, 0, 0.08);
+}
+.pt-shoe-switch-btn.is-active {
+  background: var(--pt-ink-button);
+  color: var(--pt-white);
+}
+.pt-shoe-switch-btn:focus-visible {
+  outline: 2px solid var(--pt-ink-button);
+  outline-offset: 2px;
+}
+/* phone layout (same breakpoint as the rest of this screen); placed after the base rules so
+   it wins */
+@media (max-width: 1023px) {
+  .pt-shoe-switch {
+    top: calc(559 * var(--u));
+  }
+  .pt-ready-stage .pt-shoe3d-poster {
+    width: calc(600 * var(--u) * 0.72);
+  }
+}
 /* keep the text and buttons clickable where the shoe's box overlaps them */
 .pt-ready-text,
 .pt-ready-button,
@@ -1026,4 +1094,108 @@ html[data-custom-cursor] button {
 html[data-gated],
 html[data-gated] body {
   overflow: hidden;
+}
+
+
+/* ---------- header icons: a see-through glass pill that blends in ----------
+   Almost transparent, so the photo / shoe behind the header shows through;
+   the blur keeps the icons clear without a solid white capsule. */
+.pt-header .header-pills {
+  padding: 4px 8px;
+  gap: 6px;
+  border-radius: 100px;
+  background: rgba(255, 255, 255, 0.1);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  backdrop-filter: blur(14px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.22);
+  transition: background-color 0.4s var(--pt-ease),
+    border-color 0.4s var(--pt-ease);
+}
+/* on the plain white header there is nothing to blend with: no pill at all */
+.pt-header[data-theme='solid'] .header-pills {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+/* ---------- header actions pill: compact size ----------
+   Change --hd-ctrl / --hd-icon to resize the whole pill. */
+.pt-header {
+  --hd-ctrl: 34px;
+  --hd-icon: 19px;
+  --hd-badge: 16px;
+}
+.pt-header .header-pills {
+  padding: 3px 6px;
+}
+.pt-header .header-actions {
+  gap: 6px;
+}
+.pt-header .ss-scanner-trigger,
+.pt-header .sell-pill-btn,
+.pt-header .saved-pill-btn,
+.pt-header .inbox-pill-btn,
+.pt-header .bag-pill-btn,
+.pt-header .header-search-btn {
+  width: var(--hd-ctrl);
+  height: var(--hd-ctrl);
+}
+.pt-header .header-pills svg {
+  width: var(--hd-icon);
+  height: var(--hd-icon);
+}
+.pt-header .inbox-pill-count,
+.pt-header .saved-pill-count,
+.pt-header .bag-pill-count {
+  top: 0;
+  right: -2px;
+  min-width: var(--hd-badge);
+  height: var(--hd-badge);
+  padding: 0 4px;
+  font-size: 10px;
+}
+.pt-header .header-search,
+.pt-header.is-authed .header-search {
+  height: var(--hd-ctrl);
+}
+.pt-header.is-authed .header-search {
+  width: var(--hd-ctrl);
+  margin-right: 6px;
+}
+.pt-header .header-search-form {
+  width: var(--hd-ctrl);
+  height: var(--hd-ctrl);
+}
+.pt-header .header-search-form.open {
+  width: min(300px, 70vw);
+}
+.pt-header .header-search-form input {
+  height: var(--hd-ctrl);
+  font-size: 13px;
+}
+.pt-header.is-authed .header-actions {
+  margin-right: 6px;
+}
+.pt-header .auth-header-btn,
+.pt-header .auth-user-pill {
+  height: var(--hd-ctrl);
+  min-width: 46px;
+  padding: 0 11px;
+  gap: 6px;
+  border-width: 1.5px;
+}
+.pt-header .auth-user-pill {
+  padding: 0 11px 0 4px;
+}
+.pt-header .auth-user-pill-avatar,
+.pt-header .auth-user-pill-initials {
+  width: 24px;
+  height: 24px;
+  font-size: 10px;
+}
+.pt-header .auth-verified-dot {
+  width: 7px;
+  height: 7px;
 }

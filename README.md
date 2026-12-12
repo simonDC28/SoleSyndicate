@@ -15,9 +15,11 @@ SoleSyndicate/
 │   │   ├── data/
 │   │   │   └── storeData.js     # Hero slides, shoe catalog, collections,
 │   │   │                        # reviews, categories, and size options
-│   │   ├── services/
-│   │   │   └── supabaseClient.js# Supabase authentication, listings,
-│   │   │                        # messaging, and account data functions
+│   │   ├── middleware/          # Layer between the React app and Supabase
+│   │   │   ├── supabaseClient.js# Supabase authentication, listings,
+│   │   │   │                    # messaging, and account data functions
+│   │   │   └── transactionService.js # Orders and payment status changes
+│   │   ├── services/            # External APIs and helpers (Cloudinary, AI scan, ...)
 │   │   ├── styles/
 │   │   │   ├── App.css          # Main storefront styles
 │   │   │   └── index.css        # Global styles
@@ -52,7 +54,7 @@ Do not commit your real `.env` file or share API keys publicly. Vite variables p
 - `App.jsx` remains the main application component because many storefront interactions currently share state there. It imports the catalog from `data/storeData.js`, the scanner from `components/scanner/`, and Supabase functions from `services/`.
 - Product catalog entries can now be edited in `src/data/storeData.js`.
 - Scanner UI and scanner-specific CSS can be edited in `src/components/scanner/`.
-- Supabase connection and database functions can be edited in `src/services/supabaseClient.js`.
+- Supabase connection and database functions can be edited in `src/middleware/supabaseClient.js`.
 - The uploaded `.env` file was intentionally not copied into this organized archive, to avoid redistributing private keys. Keep your original local `.env` safe and copy its values into the new `frontend/.env` if needed.
 
 ## Design
@@ -61,6 +63,11 @@ Tokens and rules live in `DESIGN.md`. CSS variables are defined at the top of
 `frontend/src/styles/App.css`.
 
 ## Security note
-
 Variables starting with `VITE_` are bundled into the browser. Keep the Gemini
 and Roboflow keys out of the frontend before launch, and never commit `.env`.
+
+## Performance testing
+
+Grafana k6 tests for the catalog workflow are in [`tests/performance/`](./tests/performance/)
+(script, runner, test plan, raw results, graphs). The analysis and answers are in
+[`docs/performance-analysis.md`](./docs/performance-analysis.md).

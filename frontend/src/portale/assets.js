@@ -1,5 +1,5 @@
 import heroShoe from '../assets/portale/hero-shoe.png';
-import readyShoe from '../assets/portale/ready-shoe.png';
+import readyShoe from '../assets/portale/samba-poster.png';
 
 const BASE = 'https://assets.uberdesigner.ai/portale';
 export const ASSETS = {

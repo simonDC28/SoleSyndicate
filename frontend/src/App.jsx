@@ -1,21 +1,37 @@
 import CheckoutSheet from './components/transactions/CheckoutSheet';
+import { backdropClose } from './components/backdropClose';
 import OrdersHubModal from './components/transactions/OrdersHubModal';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { fetchOrders, transitionOrder } from './middleware/transactionService';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  CircleUser,
   CircleUserRound,
   Handbag,
   Heart,
   HeartCheck,
+  Mail,
   Message2,
   Plus,
   Search
 } from 'pulsoicon-react';
 import './styles/App.css';
-import chatIllustration from './assets/chat.gif';
+import runningShoesIcon from './assets/running-shoes.png';
+import shoppingBagIcon from './assets/shopping-bag.webp';
+import aiScanBanner from './assets/ai-scan-banner.jpg';
+import cameraIcon from './assets/camera.png';
 import Portale from './portale/Portale';
 import AiShoeScanner from './components/scanner/AiShoeScanner';
+import ScanProgressBar from './components/ScanProgressBar';
+import { flyToBag } from './utils/flyToBag';
+import { EmojiText } from './components/EmojiIcons';
+import {
+  CLOUDINARY_MAX_UPLOAD_BYTES,
+  isCloudinaryUploadReady,
+  uploadProductImageToCloudinary
+} from './services/cloudinary';
 import LocationPin from './components/LocationPin';
+import SortMenu from './components/SortMenu';
 import SellerProfileModal from './components/SellerProfileModal';
 import { verifyListingPhotoAuthenticity } from './services/aiImageDetector';
 import {
@@ -61,6 +77,7 @@ import {
   fetchUserMessagesFromSupabase,
   isSupabaseConfigured,
   purchaseListingStockInSupabase,
+  restoreListingStockInSupabase,
   saveUserAccountToSupabase,
   sendMessageInSupabase,
   subscribeToListings,
@@ -70,10 +87,15 @@ import {
   signInWithSupabase,
   ensureSupabaseSession,
   signInToSupabaseWithGoogleIdToken,
+  fetchSiteFeedbackFromSupabase,
+  saveSiteFeedbackToSupabase,
+  fetchSellerReviewsFromSupabase,
+  saveSellerReviewToSupabase,
+  deleteSellerReviewFromSupabase,
   getSupabaseSessionUser,
   signOutOfSupabase,
   signUpWithSupabase
-} from './services/supabaseClient';
+} from './middleware/supabaseClient';
 
 // =========================================================
 // GOOGLE / GMAIL OAUTH 2.0 API HELPER (DYNAMIC SDK LOADER)
@@ -353,6 +375,27 @@ function compressImageFile(file, maxDim = 760, quality = 0.84) {
   });
 }
 
+// New accounts are not asked to pick a type: everyone starts as "Buyer & Seller" (both My
+// Orders and Seller Center in their profile). Accounts that already have another value keep
+// it ("Seller", "Buyer"; the old "Sneaker Buyer" counts as "Buyer").
+const DEFAULT_ACCOUNT_ROLE = 'Buyer & Seller';
+
+function normalizeAccountRole(role) {
+  const r = String(role || '').trim().toLowerCase();
+  if (r === 'seller') return 'Seller';
+  if (r === 'buyer' || r === 'sneaker buyer') return 'Buyer';
+  return 'Buyer & Seller';
+}
+
+// Which parts of the Orders Hub this account type gets in their profile:
+// Buyer = My Orders, Seller = Seller Center, Buyer & Seller = both.
+function accountOrderViews(role) {
+  const r = normalizeAccountRole(role);
+  if (r === 'Seller') return ['SELLER'];
+  if (r === 'Buyer') return ['BUYER'];
+  return ['BUYER', 'SELLER'];
+}
+
 function getInitials(name = 'SS') {
   return (
     name
@@ -388,9 +431,31 @@ function getProductSeller(product) {
   );
 }
 
+// "Marcus Vance" -> "marcus-vance": a seller's web address (localhost:5173/marcus-vance).
+function sellerSlug(name) {
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+// The seller named in the page address, if any: localhost:5173/asd -> "asd".
+function sellerSlugFromPath() {
+  try {
+    const first = window.location.pathname.split('/').filter(Boolean)[0] || '';
+    return sellerSlug(decodeURIComponent(first));
+  } catch {
+    return '';
+  }
+}
+
 // Photo check result for a seller listing (null for the built-in catalog).
 // Shown as a green / red pill instead of a line in Key Specifications.
 const PHOTO_AUTH_LINE = /^Photo Authenticity:/i;
+// "Seller Location" and "Listed by" are already in the seller card, so they are not
+// repeated in Key Specifications (older listings still have them saved).
+const HIDDEN_SPEC_LINE = /^(Seller Location|Listed by):/i;
 
 function getPhotoAuthenticity(product) {
   if (!product?.isUserListing) return null;
@@ -462,6 +527,289 @@ function addSizeEntry(entries, labelText, stockText) {
   return { entries: next, error: '' };
 }
 
+// The automatic "<buyer> purchased <shoe>" message that checkout drops into a chat.
+function isPurchaseMessage(text) {
+  return String(text || '').trimStart().startsWith('🛍');
+}
+
+// Accept / cancel answers to a purchase message are chat messages that start
+// with one of these. Each message names its order number (SS-261206-19F5AD),
+// which is how Orders Hub knows which order was accepted or cancelled.
+const ORDER_ACCEPTED_PREFIX = '✅ Order accepted';
+const ORDER_CANCELLED_PREFIX = '❌ Order cancelled';
+const ORDER_NUMBER_RE = /\bSS-\d{6}-[A-Z0-9]+\b/;
+function extractOrderNumber(text) {
+  const match = String(text || '').match(ORDER_NUMBER_RE);
+  return match ? match[0] : '';
+}
+function getOrderDecision(messages, purchaseIndex, orderNo = '') {
+  for (let i = purchaseIndex + 1; i < messages.length; i += 1) {
+    const text = String(messages[i].text || '').trimStart();
+    const isAccept = text.startsWith(ORDER_ACCEPTED_PREFIX);
+    const isCancel = text.startsWith(ORDER_CANCELLED_PREFIX);
+    if (orderNo) {
+      // Match by order number, wherever the answer sits in the chat.
+      if ((isAccept || isCancel) && extractOrderNumber(text) === orderNo) {
+        return {
+          type: isAccept ? 'accepted' : 'cancelled',
+          by: messages[i].senderName
+        };
+      }
+    } else {
+      // Older purchase messages without an order number: next answer wins.
+      if (isPurchaseMessage(text)) return null;
+      if (isAccept) return { type: 'accepted', by: messages[i].senderName };
+      if (isCancel) return { type: 'cancelled', by: messages[i].senderName };
+    }
+  }
+  return null;
+}
+// Pair every accept / cancel answer in a chat with the purchase message it
+// belongs to, so the purchase bubble can turn into its final state in place.
+// Returns { decisions: { [purchaseIndex]: { type, by, time } }, hidden: Set }
+// where `hidden` holds the answer messages that are now shown inside the
+// purchase bubble (so they are not drawn a second time).
+function resolveOrderDecisions(messages) {
+  const decisions = {};
+  const hidden = new Set();
+  const list = messages || [];
+  list.forEach((msg, i) => {
+    const text = String(msg.text || '').trimStart();
+    const isAccept = text.startsWith(ORDER_ACCEPTED_PREFIX);
+    const isCancel = text.startsWith(ORDER_CANCELLED_PREFIX);
+    if (!isAccept && !isCancel) return;
+    const no = extractOrderNumber(text);
+    let target = -1;
+    if (no) {
+      // Match by order number, wherever the purchase sits in the chat.
+      for (let j = 0; j < list.length; j += 1) {
+        const t = String(list[j].text || '').trimStart();
+        if (isPurchaseMessage(t) && extractOrderNumber(t) === no) {
+          target = j;
+          break;
+        }
+      }
+    } else {
+      // Older answers without an order number: the closest earlier purchase
+      // that is still waiting for an answer.
+      for (let j = i - 1; j >= 0; j -= 1) {
+        const t = String(list[j].text || '').trimStart();
+        if (isPurchaseMessage(t) && !decisions[j]) {
+          target = j;
+          break;
+        }
+      }
+    }
+    if (target < 0) return;
+    // The first answer decides; later duplicates are just hidden.
+    if (!decisions[target]) {
+      decisions[target] = {
+        type: isAccept ? 'accepted' : 'cancelled',
+        by: msg.senderName,
+        byEmail: msg.senderEmail,
+        time: msg.time
+      };
+    }
+    hidden.add(i);
+  });
+  return { decisions, hidden };
+}
+// order number -> 'pending' | 'accepted' | 'cancelled', read from all chats.
+function buildOrderDecisions(threads) {
+  const result = {};
+  const answers = [];
+  Object.values(threads || {}).forEach((thread) => {
+    (thread.messages || []).forEach((msg) => {
+      const text = String(msg.text || '').trimStart();
+      const no = extractOrderNumber(text);
+      if (!no) return;
+      if (isPurchaseMessage(text)) {
+        if (!result[no]) result[no] = 'pending';
+      } else if (text.startsWith(ORDER_ACCEPTED_PREFIX)) {
+        answers.push({ no, status: 'accepted', at: msg.createdAt || '' });
+      } else if (text.startsWith(ORDER_CANCELLED_PREFIX)) {
+        answers.push({ no, status: 'cancelled', at: msg.createdAt || '' });
+      }
+    });
+  });
+  // Oldest first, so the latest answer wins.
+  answers
+    .sort((x, y) => String(x.at).localeCompare(String(y.at)))
+    .forEach(({ no, status }) => {
+      result[no] = status;
+    });
+  return result;
+}
+// Delivery answers the seller posts in the chat once an accepted order is on
+// its way. They are chat messages so the buyer sees them too, and so the
+// Seller Center can rebuild its order list from the chat.
+const ORDER_DELIVERED_PREFIX = '📦 Order delivered';
+const ORDER_NOT_DELIVERED_PREFIX = '🚫 Order not delivered';
+// The buyer's answer once the seller says it was delivered.
+const ORDER_RECEIVED_PREFIX = '📬 Order received';
+const ORDER_NOT_RECEIVED_PREFIX = '⚠️ Order not received';
+// order number -> 'delivered' | 'notdelivered' | 'received' | 'notreceived'
+// (the latest answer in the chats wins).
+function buildOrderDeliveryStates(threads) {
+  const answers = [];
+  Object.values(threads || {}).forEach((thread) => {
+    (thread.messages || []).forEach((msg, idx) => {
+      const text = String(msg.text || '').trimStart();
+      const no = extractOrderNumber(text);
+      if (!no) return;
+      let state = '';
+      if (text.startsWith(ORDER_DELIVERED_PREFIX)) state = 'delivered';
+      else if (text.startsWith(ORDER_NOT_DELIVERED_PREFIX)) state = 'notdelivered';
+      else if (text.startsWith(ORDER_RECEIVED_PREFIX)) state = 'received';
+      else if (text.startsWith(ORDER_NOT_RECEIVED_PREFIX)) state = 'notreceived';
+      if (state) answers.push({ no, state, at: msg.createdAt || '', idx });
+    });
+  });
+  const result = {};
+  answers
+    .sort((x, y) => String(x.at).localeCompare(String(y.at)) || x.idx - y.idx)
+    .forEach(({ no, state }) => {
+      result[no] = state;
+    });
+  return result;
+}
+// order number -> { delivered, notdelivered, received, notreceived, cancelled }: when each delivery /
+// receipt answer was sent in the chat (the latest one of each kind), for the Orders Hub.
+function buildOrderDeliveryTimes(threads) {
+  const times = {};
+  const kinds = [
+    ['delivered', ORDER_DELIVERED_PREFIX],
+    ['notdelivered', ORDER_NOT_DELIVERED_PREFIX],
+    ['received', ORDER_RECEIVED_PREFIX],
+    ['notreceived', ORDER_NOT_RECEIVED_PREFIX],
+    ['cancelled', ORDER_CANCELLED_PREFIX]
+  ];
+  Object.values(threads || {}).forEach((thread) => {
+    (thread.messages || []).forEach((msg) => {
+      const text = String(msg.text || '').trimStart();
+      const no = extractOrderNumber(text);
+      if (!no) return;
+      const kind = kinds.find(([, prefix]) => text.startsWith(prefix));
+      if (!kind) return;
+      const at = msg.createdAt || '';
+      const bucket = (times[no] = times[no] || {});
+      if (!bucket[kind[0]] || String(at).localeCompare(String(bucket[kind[0]])) >= 0) {
+        bucket[kind[0]] = at;
+      }
+    });
+  });
+  return times;
+}
+// Chat list: a shopping bag shows on a conversation while someone's purchase of the
+// current member's pair is waiting for an answer. Once the seller accepts or
+// declines it, the bag goes away.
+function threadHasBuyerOrder(thread, myEmail) {
+  const me = String(myEmail || '').trim().toLowerCase();
+  if (!me || String(thread?.sellerEmail || '').trim().toLowerCase() !== me) {
+    return false;
+  }
+  const messages = thread.messages || [];
+  const { decisions } = resolveOrderDecisions(messages);
+  return messages.some((m, i) => isPurchaseMessage(m.text) && !decisions[i]);
+}
+// Which delivery / receipt answer a chat message is (or '' for a normal message).
+function getSystemMessageKind(text) {
+  const t = String(text || '').trimStart();
+  if (t.startsWith(ORDER_NOT_DELIVERED_PREFIX)) return 'notdelivered';
+  if (t.startsWith(ORDER_DELIVERED_PREFIX)) return 'delivered';
+  if (t.startsWith(ORDER_NOT_RECEIVED_PREFIX)) return 'notreceived';
+  if (t.startsWith(ORDER_RECEIVED_PREFIX)) return 'received';
+  return '';
+}
+
+// Small round icons used by the order messages in the chat.
+function ChatGlyph({ name, size = 18 }) {
+  const paths = {
+    x: <path d="M7 7l10 10M17 7L7 17" />,
+    check: <path d="M5 12.5l4.5 4.5L19 7.5" />,
+    bag: <path d="M6 8h12l-1 12H7L6 8zM9 8V6.5a3 3 0 0 1 6 0V8" />,
+    box: <path d="M3.5 7.5L12 3l8.5 4.5v9L12 21l-8.5-4.5v-9zM3.5 7.5L12 12l8.5-4.5M12 12v9" />,
+    warn: <path d="M12 4l9 16H3L12 4zM12 10v4.5M12 17.5v.01" />
+  };
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {name === 'x-circle' && <circle cx="12" cy="12" r="9" />}
+      {name === 'x-circle' ? paths.x : paths[name]}
+    </svg>
+  );
+}
+
+// A coloured card for an order update (purchased / canceled / delivered).
+function ChatOrderCard({ tone, icon, title, time, children }) {
+  return (
+    <div className="chat-card-row">
+      <div className={`chat-card ${tone}`}>
+        <span className={`chat-card-icon ${tone}`}>
+          <ChatGlyph name={icon} size={20} />
+        </span>
+        <div className="chat-card-body">
+          <strong className="chat-card-title">{title}</strong>
+          {children}
+          <span className="chat-card-time">{time}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const PURCHASE_TEXT_RE =
+  /purchased (.+?) \((\d+) pairs?(?:, (.+?))?\) for ₱([\d,.]+)/;
+// Orders this member sells, read from the purchase messages in their chats.
+function buildSellerChatOrders(threads, myEmail) {
+  const me = String(myEmail || '').trim().toLowerCase();
+  const byNo = {};
+  Object.values(threads || {}).forEach((thread) => {
+    if (String(thread.sellerEmail || '').trim().toLowerCase() !== me) return;
+    (thread.messages || []).forEach((msg) => {
+      const text = String(msg.text || '').trimStart();
+      const no = extractOrderNumber(text);
+      if (!no) return;
+      if (isPurchaseMessage(text)) {
+        const m = text.match(PURCHASE_TEXT_RE);
+        byNo[no] = {
+          ...(byNo[no] || {}),
+          order_number: no,
+          threadKey: thread.threadKey,
+          listing_id: thread.listingId,
+          buyerName: msg.senderName || thread.buyerName || '',
+          title: m ? m[1] : thread.listingName || 'Order',
+          quantity: m ? Number(m[2]) : 1,
+          size: m && m[3] ? m[3] : '',
+          total: m ? Number(m[4].replace(/,/g, '')) : Number(thread.listingPrice || 0),
+          image: thread.listingImage || '',
+          created_at: msg.createdAt || ''
+        };
+      } else if (text.startsWith(ORDER_DELIVERED_PREFIX)) {
+        byNo[no] = { ...(byNo[no] || {}), deliveryResult: 'delivered' };
+      } else if (text.startsWith(ORDER_NOT_DELIVERED_PREFIX)) {
+        byNo[no] = { ...(byNo[no] || {}), deliveryResult: 'notdelivered' };
+      }
+    });
+  });
+  return Object.values(byNo).filter((o) => o.threadKey);
+}
+const FEEDBACK_TITLES = {
+  5: 'LOVING SOLESYNDICATE',
+  4: 'GREAT EXPERIENCE',
+  3: 'DECENT, ROOM TO GROW',
+  2: 'NEEDS IMPROVEMENT',
+  1: 'DISAPPOINTED'
+};
 function isListingOwner(product, user) {
   if (!product?.isUserListing || !user?.email || !product?.ownerEmail) {
     return false;
@@ -473,6 +821,26 @@ function isListingOwner(product, user) {
 
 function buildThreadKey(listingId, buyerEmail) {
   return `${String(listingId)}::${buyerEmail.trim().toLowerCase()}`;
+}
+
+// Finds the chat I already have with a given person (any listing, and
+// whichever of us is the buyer or the seller). The chat with the newest
+// message wins; empty chats come last.
+function findExistingThreadWithPerson(threads, myEmail, otherEmail) {
+  const me = String(myEmail || '').trim().toLowerCase();
+  const other = String(otherEmail || '').trim().toLowerCase();
+  const lastActivity = (t) => {
+    const last = t.messages?.[t.messages.length - 1];
+    return last?.createdAt ? new Date(last.createdAt).getTime() || 0 : 0;
+  };
+  const matches = Object.values(threads || {})
+    .filter(
+      (t) =>
+        (t.buyerEmail === me && t.sellerEmail === other) ||
+        (t.sellerEmail === me && t.buyerEmail === other)
+    )
+    .sort((a, b) => lastActivity(b) - lastActivity(a));
+  return matches[0] || null;
 }
 
 function groupMessageRowsIntoThreads(rows) {
@@ -596,6 +964,9 @@ function GoogleSignInButton({
 // "Remember me": ticked = stay logged in for 30 days; unticked = only while
 // this browser tab stays open.
 const STORAGE_REMEMBER_KEY = 'solesyndicate_remember_v1';
+// Signing in with this account sends you to the /admin analytics page.
+const ADMIN_EMAIL = 'solesyndicateadmin@gmail.com';
+
 const TAB_SESSION_KEY = 'solesyndicate_tab_session_v1';
 const REMEMBER_DAYS = 30;
 const STORAGE_REMEMBERED_EMAIL_KEY = 'solesyndicate_remembered_email_v1';
@@ -710,6 +1081,14 @@ function formatLocation(a) {
   ]
     .filter(Boolean)
     .join(', ');
+}
+
+// Mobile number helpers (Philippine format: 09171234567 or +639171234567).
+function cleanPhone(raw) {
+  return String(raw || '').replace(/[\s()-]/g, '');
+}
+function isValidPhone(raw) {
+  return /^(\+?63|0)9\d{9}$/.test(cleanPhone(raw));
 }
 
 // Full address line for the profile:
@@ -963,7 +1342,7 @@ function AddressPicker({ value, onChange, placeholder }) {
         createPortal(
           <div
             className="ap-overlay"
-            onClick={() => setOpen(false)}
+            {...backdropClose(() => setOpen(false))}
             role="dialog"
             aria-modal="true"
             aria-label="Choose your address"
@@ -1098,7 +1477,7 @@ function AuthModal({
   // After sign up: the "What do we call you?" page
   const [pendingNewUser, setPendingNewUser] = useState(null);
   const [callName, setCallName] = useState('');
-  const [role, setRole] = useState('Buyer & Seller');
+  const role = DEFAULT_ACCOUNT_ROLE;
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   // Address chosen from the picker (Country > Region > Province > City > Barangay)
@@ -1110,6 +1489,8 @@ function AuthModal({
     barangay: ''
   });
   const [postal, setPostal] = useState('');
+  const [phone, setPhone] = useState('');
+  const [onboardPhone, setOnboardPhone] = useState('');
   const [onboardAddr, setOnboardAddr] = useState({
     country: '',
     region: '',
@@ -1138,7 +1519,7 @@ function AuthModal({
 
   const [pendingGoogleProfile, setPendingGoogleProfile] = useState(null);
   const [onboardName, setOnboardName] = useState('');
-  const [onboardBio, setOnboardBio] = useState('');
+  const onboardRole = DEFAULT_ACCOUNT_ROLE;
 
   // Everything that happens once we know which Google account is signing in.
   const finishGoogleLogin = async (googleUser) => {
@@ -1162,6 +1543,7 @@ function AuthModal({
           email: cleanEmail,
           location: cloudMatch.location || '',
           address: cloudMatch.address || undefined,
+          phone: cloudMatch.phone || '',
           role: cloudMatch.role || 'Buyer & Seller',
           avatar: googleUser.avatar || cloudMatch.avatar || '',
           bio: cloudMatch.bio || '',
@@ -1188,7 +1570,6 @@ function AuthModal({
     } else {
       setPendingGoogleProfile(googleUser);
       setOnboardName(googleUser.name || '');
-      setOnboardBio('Verified Gmail member • SoleSyndicate community');
       setMode('google-onboard');
     }
   };
@@ -1243,6 +1624,10 @@ function AuthModal({
       setError('Please enter your display name and choose your location.');
       return;
     }
+    if (!isValidPhone(onboardPhone)) {
+      setError('Please enter a valid mobile number, e.g. 0917 123 4567.');
+      return;
+    }
 
     setIsSubmitting(true);
     await completeAuth(
@@ -1255,11 +1640,10 @@ function AuthModal({
         email: pendingGoogleProfile.email.trim().toLowerCase(),
         location: onboardLocationText,
         address: { ...onboardAddr },
-        role: 'Buyer & Seller',
+        phone: cleanPhone(onboardPhone),
+        role: onboardRole,
         avatar: pendingGoogleProfile.avatar || '',
-        bio:
-          onboardBio.trim() ||
-          'Verified Gmail member • SoleSyndicate community',
+        bio: `${onboardRole} • ${onboardLocationText}`,
         accessToken: pendingGoogleProfile.accessToken,
         createdAt: new Date().toLocaleDateString('en-US', {
           month: 'short',
@@ -1305,6 +1689,7 @@ function AuthModal({
               cleanEmail.split('@')[0],
             email: cleanEmail,
             location: cloudProfile?.location || '',
+            phone: cloudProfile?.phone || '',
             role: cloudProfile?.role || 'Buyer & Seller',
             avatar: cloudProfile?.avatar || '',
             bio: cloudProfile?.bio || '',
@@ -1336,6 +1721,7 @@ function AuthModal({
             password: cloudProfile.password,
             location: cloudProfile.location || '',
             address: cloudProfile.address || undefined,
+            phone: cloudProfile.phone || '',
             role: cloudProfile.role || 'Buyer & Seller',
             avatar: cloudProfile.avatar || '',
             bio: cloudProfile.bio || '',
@@ -1389,6 +1775,10 @@ function AuthModal({
       setError('Please enter your Gmail address.');
       return;
     }
+    if (!isValidPhone(phone)) {
+      setError('Please enter a valid mobile number, e.g. 0917 123 4567.');
+      return;
+    }
     if (!addr.country || !addr.city || (isPHAddr && !addr.barangay)) {
       setError('Please choose your location (tap the Address row).');
       return;
@@ -1440,6 +1830,7 @@ function AuthModal({
           email: cleanEmail,
           location: cleanLocation,
           address,
+          phone: cleanPhone(phone),
           role,
           avatar: '',
           bio: `${role} • ${cleanLocation}`,
@@ -1474,6 +1865,7 @@ function AuthModal({
         password,
         location: cleanLocation,
         address,
+        phone: cleanPhone(phone),
         role,
         avatar: '',
         bio: `${role} • ${cleanLocation}`,
@@ -1510,7 +1902,7 @@ function AuthModal({
   return (
     <div
       className="qv-backdrop auth-glass-backdrop"
-      onClick={onClose}
+      {...backdropClose(onClose)}
       role="dialog"
       aria-modal="true"
       aria-label="SoleSyndicate Account Authentication"
@@ -1568,25 +1960,20 @@ function AuthModal({
           <>
             <h2 className="auth-glass-title">Almost there</h2>
             <p className="auth-glass-sub">
-              Your Gmail was verified by Google. Confirm your profile to start
-              buying and listing sneakers.
+              Confirm your profile to start buying and listing sneakers.
             </p>
 
             <div className="google-onboard-card auth-glass-card">
-              {pendingGoogleProfile.avatar ? (
-                <img
-                  src={pendingGoogleProfile.avatar}
-                  alt={pendingGoogleProfile.name}
-                />
-              ) : (
-                <div className="seller-mini-initials">
-                  {getInitials(pendingGoogleProfile.name)}
-                </div>
-              )}
+              <ProfileImage
+                src={pendingGoogleProfile.avatar}
+                alt={pendingGoogleProfile.name}
+                fallback={
+                  <div className="seller-mini-initials">
+                    {getInitials(pendingGoogleProfile.name)}
+                  </div>
+                }
+              />
               <div>
-                <span className="google-onboard-badge">
-                  ✓ VERIFIED GMAIL ACCOUNT
-                </span>
                 <div className="google-onboard-email">
                   {pendingGoogleProfile.email}
                 </div>
@@ -1614,29 +2001,34 @@ function AuthModal({
                 </span>
               </div>
 
+              <div className="glass-input">
+                <input
+                  id="onboard-phone"
+                  type="tel"
+                  inputMode="tel"
+                  required
+                  aria-label="Mobile number"
+                  autoComplete="tel"
+                  value={onboardPhone}
+                  onChange={(e) =>
+                    setOnboardPhone(e.target.value.replace(/[^\d+\s()-]/g, ''))
+                  }
+                  placeholder="Mobile number (e.g. 0917 123 4567)"
+                />
+              </div>
+
               <AddressPicker
                 value={onboardAddr}
                 onChange={setOnboardAddr}
                 placeholder="Country, Region, City"
               />
 
-              <div className="glass-input">
-                <textarea
-                  id="onboard-bio"
-                  rows={2}
-                  aria-label="Member or seller bio"
-                  value={onboardBio}
-                  onChange={(e) => setOnboardBio(e.target.value)}
-                  placeholder="Short bio"
-                />
-              </div>
-
               <button
                 type="submit"
                 className="glass-submit"
                 disabled={isSubmitting}
               >
-                {isSubmitting ? 'Creating account...' : 'Finish & Enter Store'}
+                {isSubmitting ? 'Creating account...' : 'Done'}
               </button>
             </form>
           </>
@@ -1773,15 +2165,19 @@ function AuthModal({
                 </div>
 
                 <div className="glass-input">
-                  <select
-                    id="reg-role"
-                    aria-label="Account role"
-                    value={role}
-                    onChange={(e) => setRole(e.target.value)}
-                  >
-                    <option value="Buyer & Seller">Buyer &amp; Seller</option>
-                    <option value="Sneaker Buyer">Sneaker Buyer</option>
-                  </select>
+                  <input
+                    id="reg-phone"
+                    type="tel"
+                    inputMode="tel"
+                    required
+                    aria-label="Mobile number"
+                    autoComplete="tel"
+                    value={phone}
+                    onChange={(e) =>
+                      setPhone(e.target.value.replace(/[^\d+\s()-]/g, ''))
+                    }
+                    placeholder="Mobile number (e.g. 0917 123 4567)"
+                  />
                 </div>
 
                 <div className="glass-group-title">Address</div>
@@ -1893,7 +2289,12 @@ function getPurchaseReviewTargets(items, user) {
       return; // can't review yourself
     }
     if (!map.has(sellerName)) {
-      map.set(sellerName, { sellerName, location: seller.location, shoes: [] });
+      map.set(sellerName, {
+        sellerName,
+        sellerEmail: ownerEmail,
+        location: seller.location,
+        shoes: []
+      });
     }
     map.get(sellerName).shoes.push(it.name);
   });
@@ -1917,6 +2318,7 @@ function PurchaseReviewModal({ targets, onSubmitReview, onClose }) {
       if (!d?.rating) continue; // optional: skip sellers left unrated
       const res = onSubmitReview({
         sellerName: t.sellerName,
+        sellerEmail: t.sellerEmail,
         rating: d.rating,
         comment: d.comment || '',
         shoeTitle: t.shoes.join(', '),
@@ -1933,7 +2335,7 @@ function PurchaseReviewModal({ targets, onSubmitReview, onClose }) {
   return (
     <div
       className="qv-backdrop"
-      onClick={onClose}
+      {...backdropClose(onClose)}
       role="dialog"
       aria-modal="true"
       aria-label="Review your seller"
@@ -2010,13 +2412,129 @@ function PurchaseReviewModal({ targets, onSubmitReview, onClose }) {
   );
 }
 
+// Small line icons for the account hub (one place, so every icon shares the same stroke).
+const HUB_ICONS = {
+  user: (
+    <>
+      <circle cx="12" cy="8" r="4" />
+      <path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1" />
+    </>
+  ),
+  tag: (
+    <>
+      <path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z" />
+      <circle cx="7.5" cy="7.5" r="1" />
+    </>
+  ),
+  clipboard: (
+    <>
+      <rect x="5" y="4" width="14" height="17" rx="2" />
+      <rect x="9" y="2" width="6" height="4" rx="1" />
+      <path d="M9 12h6M9 16h4" />
+    </>
+  ),
+  cart: (
+    <>
+      <circle cx="9" cy="20" r="1.3" />
+      <circle cx="18" cy="20" r="1.3" />
+      <path d="M2 3h3l2.6 12.4a1 1 0 0 0 1 .8h9.4a1 1 0 0 0 1-.8L21 7H6" />
+    </>
+  ),
+  star: <path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z" />,
+  mail: (
+    <>
+      <rect x="3" y="5" width="18" height="14" rx="2" />
+      <path d="M3 7l9 6 9-6" />
+    </>
+  ),
+  logout: (
+    <>
+      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+      <path d="M16 17l5-5-5-5M21 12H9" />
+    </>
+  ),
+  pin: (
+    <>
+      <path d="M12 21s7-6.2 7-11.5A7 7 0 0 0 5 9.5C5 14.8 12 21 12 21z" />
+      <circle cx="12" cy="9.5" r="2.5" />
+    </>
+  ),
+  phone: (
+    <path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A15 15 0 0 1 3 6a2 2 0 0 1 2-2z" />
+  ),
+  people: (
+    <>
+      <circle cx="9" cy="8" r="3.2" />
+      <path d="M3 20a6 6 0 0 1 12 0" />
+      <path d="M16 5.2a3.2 3.2 0 0 1 0 5.6M18 14a6 6 0 0 1 3 6" />
+    </>
+  ),
+  chevron: <path d="M9 6l6 6-6 6" />,
+  close: <path d="M6 6l12 12M18 6L6 18" />
+};
+
+// A profile picture that falls back to the no-photo look when its link is broken or
+// blocked (otherwise the browser shows the person's name as text inside the circle).
+function ProfileImage({ src, alt, className, fallback }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+  if (!src || failed) return fallback;
+  return (
+    <img
+      src={src}
+      alt={alt}
+      className={className}
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
+function HubIcon({ name }) {
+  if (name === 'avatar') {
+    // grey person silhouette, shown when there is no profile photo
+    return (
+      <svg viewBox="0 0 96 96" className="ah-icon-avatar" aria-hidden="true">
+        <rect width="96" height="96" fill="#e5e7eb" />
+        <circle cx="48" cy="38" r="17" fill="#b4b9c2" />
+        <path d="M14 96c2-20 16-32 34-32s32 12 34 32z" fill="#b4b9c2" />
+      </svg>
+    );
+  }
+  if (name === 'starFill') {
+    return (
+      <svg viewBox="0 0 24 24" className="ah-icon" aria-hidden="true" fill="currentColor">
+        <path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className="ah-icon"
+      aria-hidden="true"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      {HUB_ICONS[name]}
+    </svg>
+  );
+}
+
 function AccountHubModal({
   user,
   userListings,
-  orders,
+  initialTab = 'profile',
+  ordersPanel = null,
+  orders = [],
   favoritesCount,
   sellerReviewsMap,
-  onRateOrder,
+  allBuyerReviews = [],
   onClose,
   onUpdateProfile,
   onDeleteListing,
@@ -2024,12 +2542,14 @@ function AccountHubModal({
   onOpenSellModal,
   onSignOut
 }) {
-  const [activeTab, setActiveTab] = useState('profile');
+  const [activeTab, setActiveTab] = useState(initialTab);
   const [nameDraft, setNameDraft] = useState(user.name || '');
   const [locationDraft, setLocationDraft] = useState(user.location || '');
   // The address chosen at sign-up, ready to edit.
   const [addressDraft, setAddressDraft] = useState(user.address || {});
   const [bioDraft, setBioDraft] = useState(user.bio || '');
+  const [phoneDraft, setPhoneDraft] = useState(user.phone || '');
+  const [phoneError, setPhoneError] = useState('');
   const [savedNotice, setSavedNotice] = useState(false);
 
   // Reviews other users left about me + reviews I wrote about others.
@@ -2037,10 +2557,39 @@ function AccountHubModal({
     { name: user.name },
     sellerReviewsMap
   );
-  const reviewsAboutMe = myReviewSummary.reviews;
+  // Reviews follow the account: by email, by my name, or by the seller name my
+  // listings were posted under (so renaming the profile never hides reviews).
+  const myEmailKey = String(user.email || '').trim().toLowerCase();
+  const myNameKeys = new Set(
+    [user.name, ...userListings.map((p) => p.seller?.name)]
+      .filter(Boolean)
+      .map((n) => String(n).trim().toLowerCase())
+  );
+  const reviewsAboutMe = (() => {
+    const seen = new Set();
+    const out = [];
+    const add = (r) => {
+      if (!r || seen.has(r.id)) return;
+      seen.add(r.id);
+      out.push(r);
+    };
+    myReviewSummary.reviews.forEach(add);
+    allBuyerReviews.forEach((r) => {
+      const byEmail =
+        myEmailKey && String(r.sellerEmail || '').toLowerCase() === myEmailKey;
+      const byName = myNameKeys.has(String(r.sellerName).trim().toLowerCase());
+      if (byEmail || byName) add(r);
+    });
+    return out;
+  })();
 
   const handleSaveProfile = (e) => {
     e.preventDefault();
+    if (phoneDraft.trim() && !isValidPhone(phoneDraft)) {
+      setPhoneError('Enter a valid mobile number, e.g. 0917 123 4567.');
+      return;
+    }
+    setPhoneError('');
     const nextAddress = addressDraft.country
       ? { ...addressDraft, postalCode: user.address?.postalCode || '' }
       : user.address;
@@ -2053,218 +2602,261 @@ function AccountHubModal({
         locationDraft.trim() ||
         user.location,
       address: nextAddress,
+      phone: phoneDraft.trim() ? cleanPhone(phoneDraft) : '',
       bio: bioDraft.trim()
     });
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 3000);
   };
 
+  const reviewsLabel =
+    reviewsAboutMe.length > 0
+      ? `${myReviewSummary.rating} (${reviewsAboutMe.length} ${
+          reviewsAboutMe.length === 1 ? 'review' : 'reviews'
+        })`
+      : 'No reviews yet';
+  const fullAddress = formatFullAddress(user.address) || user.location;
+  const isAdmin = String(user?.email || '').trim().toLowerCase() === ADMIN_EMAIL;
+
+  // Left menu and the tab pills both drive the same `activeTab`.
+  // Buyer = My Orders, Seller = Seller Center, Buyer & Seller = both.
+  const orderViews = accountOrderViews(user.role);
+  const canBuy = orderViews.includes('BUYER');
+  const canSell = orderViews.includes('SELLER');
+  const ordersMenuLabel = canSell && !canBuy ? 'Seller Center' : 'My Orders';
+  const ordersTabLabel =
+    canBuy && canSell ? 'My Orders & Seller Center' : canSell ? 'Seller Center' : 'My Orders';
+
+  const menuItems = [
+    { id: 'profile', label: 'My Account', icon: 'user' },
+    { id: 'listings', label: 'My Listings', icon: 'tag' },
+    { id: 'orders', label: ordersMenuLabel, icon: 'clipboard' },
+    { id: 'reviews', label: 'My Reviews', icon: 'star' }
+  ];
+  const tabItems = [
+    { id: 'profile', label: 'Account & Profile', icon: 'user' },
+    { id: 'listings', label: `My Listings (${userListings.length})`, icon: 'tag' },
+    { id: 'orders', label: ordersTabLabel, icon: 'cart' },
+    { id: 'reviews', label: `My Reviews (${reviewsAboutMe.length})`, icon: 'star' }
+  ];
+  const stats = [
+    { label: 'Saved', value: favoritesCount },
+    { label: 'Listings', value: userListings.length, tab: 'listings' },
+    // what you bought: sellers-only accounts do not have this
+    ...(canBuy ? [{ label: 'Orders', value: orders.length, tab: 'orders' }] : []),
+    { label: 'Reviews', value: reviewsAboutMe.length, tab: 'reviews' }
+  ];
+
   return (
     <div
       className="qv-backdrop"
-      onClick={onClose}
+      {...backdropClose(onClose)}
       role="dialog"
       aria-modal="true"
       aria-label="Member Account Hub"
     >
-      <div
-        className="profile-modal account-profile-modal"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <button
-          type="button"
-          className="qv-close"
-          aria-label="Close account hub"
-          onClick={onClose}
-        >
-          ✕
-        </button>
-
-        <div className="profile-banner-card">
-          <div className="profile-banner-avatar">
-            {user.avatar ? (
-              <img src={user.avatar} alt={user.name} />
-            ) : (
-              <span>{getInitials(user.name)}</span>
-            )}
+      <div className="ah-modal" onClick={(e) => e.stopPropagation()}>
+        <aside className="ah-sidebar">
+          <div className="ah-brand">
+            SoleSyndicate<span>.</span>
           </div>
+          <nav className="ah-menu" aria-label="Account menu">
+            {menuItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`ah-menu-item ${activeTab === item.id ? 'active' : ''}`}
+                aria-current={activeTab === item.id ? 'page' : undefined}
+                onClick={() => setActiveTab(item.id)}
+              >
+                <HubIcon name={item.icon} />
+                {item.label}
+              </button>
+            ))}
+            <button type="button" className="ah-menu-item ah-menu-logout" onClick={onSignOut}>
+              <HubIcon name="logout" />
+              Log Out
+            </button>
+          </nav>
+        </aside>
 
-          <div className="profile-banner-info">
-            <div className="profile-banner-name-row">
-              <h2>{user.name}</h2>
-              {user.emailVerified === true && (
-                <span className="profile-verified-badge" aria-label="Verified account">
-                  ✓ Verified
-                </span>
-              )}
-            </div>
-            <div className="profile-banner-meta">
-              <span>✉ {user.email}</span>
-            </div>
-            {(formatFullAddress(user.address) || user.location) && (
-              <p className="profile-banner-address">
-                <LocationPin />{' '}
-                {formatFullAddress(user.address) || user.location}
-              </p>
-            )}
-            {user.bio && <p className="profile-banner-bio">{user.bio}</p>}
+        <div className="ah-main">
+          <header className="ah-banner">
             <button
               type="button"
-              className="profile-banner-rating"
-              onClick={() => setActiveTab('reviews')}
-              aria-label="View reviews about you"
+              className="ah-close"
+              aria-label="Close account hub"
+              onClick={onClose}
             >
-              {reviewsAboutMe.length > 0 ? (
-                <>
-                  <span className="sp-stars">
-                    {'★'.repeat(Math.round(Number(myReviewSummary.rating) || 0))}
-                  </span>{' '}
-                  <strong>{myReviewSummary.rating}</strong> (
-                  {reviewsAboutMe.length}{' '}
-                  {reviewsAboutMe.length === 1 ? 'review' : 'reviews'})
-                </>
-              ) : (
-                'No reviews yet'
-              )}
+              <HubIcon name="close" />
             </button>
-          </div>
 
-          <div className="profile-stats-row">
-            <div className="profile-stat-box">
-              <strong>{favoritesCount}</strong>
-              <span>Saved</span>
+            <div className="ah-avatar">
+              <ProfileImage
+                src={user.avatar}
+                alt={user.name}
+                fallback={<HubIcon name="avatar" />}
+              />
             </div>
-            <div className="profile-stat-box">
-              <strong>{userListings.length}</strong>
-              <span>Listings</span>
-            </div>
-            <div className="profile-stat-box">
-              <strong>{orders.length}</strong>
-              <span>Orders</span>
-            </div>
-            <div
-              className="profile-stat-box profile-stat-clickable"
-              role="button"
-              tabIndex={0}
-              onClick={() => setActiveTab('reviews')}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') setActiveTab('reviews');
-              }}
-            >
-              <strong>{reviewsAboutMe.length}</strong>
-              <span>Reviews</span>
-            </div>
-          </div>
-        </div>
 
-        <div className="profile-tabs">
-          <button
-            type="button"
-            className={`profile-tab-btn ${
-              activeTab === 'profile' ? 'active' : ''
-            }`}
-            onClick={() => setActiveTab('profile')}
-          >
-            Account &amp; Profile
-          </button>
-          <button
-            type="button"
-            className={`profile-tab-btn ${
-              activeTab === 'listings' ? 'active' : ''
-            }`}
-            onClick={() => setActiveTab('listings')}
-          >
-            My Listings ({userListings.length})
-          </button>
-          <button
-            type="button"
-            className={`profile-tab-btn ${
-              activeTab === 'orders' ? 'active' : ''
-            }`}
-            onClick={() => setActiveTab('orders')}
-          >
-            Order History ({orders.length})
-          </button>
-          <button
-            type="button"
-            className={`profile-tab-btn ${
-              activeTab === 'reviews' ? 'active' : ''
-            }`}
-            onClick={() => setActiveTab('reviews')}
-          >
-            My Reviews ({reviewsAboutMe.length})
-          </button>
-        </div>
-
-        <div className="profile-tab-panel">
-          {activeTab === 'profile' && (
-            <form className="profile-edit-form" onSubmit={handleSaveProfile}>
-              {savedNotice && (
-                <div className="profile-saved-toast">
-                  ✓ Profile updated and saved to your account!
-                </div>
+            <div className="ah-identity">
+              <h2>{user.name}</h2>
+              <p className="ah-line">
+                <HubIcon name="mail" />
+                <span>{user.email}</span>
+              </p>
+              {fullAddress && (
+                <p className="ah-line">
+                  <HubIcon name="pin" />
+                  <span>{fullAddress}</span>
+                </p>
               )}
-
-              <div className="sell-row-2">
-                <div className="auth-field">
-                  <label htmlFor="hub-name">DISPLAY NAME</label>
-                  <input
-                    id="hub-name"
-                    type="text"
-                    value={nameDraft}
-                    onChange={(e) => setNameDraft(e.target.value)}
-                  />
-                </div>
-                <div className="auth-field">
-                  <label htmlFor="hub-location">ADDRESS</label>
-                  <AddressPicker
-                    value={addressDraft}
-                    onChange={(a) => {
-                      setAddressDraft(a);
-                      setLocationDraft(formatLocation(a));
-                    }}
-                    placeholder={
-                      formatFullAddress(user.address) ||
-                      locationDraft ||
-                      'Choose your address'
-                    }
-                  />
-                </div>
-              </div>
-
-              <div className="auth-field">
-                <label htmlFor="hub-bio">BIO / MEETUP PREFERENCES</label>
-                <textarea
-                  id="hub-bio"
-                  rows={2}
-                  value={bioDraft}
-                  onChange={(e) => setBioDraft(e.target.value)}
-                />
-              </div>
-
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  gap: 10,
-                  marginTop: 6
-                }}
+              {user.phone && (
+                <p className="ah-line">
+                  <HubIcon name="phone" />
+                  <span>{user.phone}</span>
+                </p>
+              )}
+              <button
+                type="button"
+                className="ah-rating"
+                onClick={() => setActiveTab('reviews')}
+                aria-label="View reviews about you"
               >
-                <button
-                  type="button"
-                  className="account-signout-btn"
-                  onClick={onSignOut}
-                >
-                  Save &amp; Sign Out
-                </button>
-                <button type="submit" className="sell-submit-btn">
-                  Save Profile Changes
-                </button>
-              </div>
-            </form>
-          )}
+                {reviewsAboutMe.length > 0 && <HubIcon name="starFill" />}
+                {reviewsAboutMe.length > 0 ? (
+                  <>
+                    <strong>{myReviewSummary.rating}</strong>
+                    <span>
+                      ({reviewsAboutMe.length}{' '}
+                      {reviewsAboutMe.length === 1 ? 'review' : 'reviews'})
+                    </span>
+                  </>
+                ) : (
+                  <span>{reviewsLabel}</span>
+                )}
+              </button>
+            </div>
+
+            <div className="ah-stats">
+              {stats.map((st) =>
+                st.tab ? (
+                  <button
+                    key={st.label}
+                    type="button"
+                    className="ah-stat ah-stat-link"
+                    onClick={() => setActiveTab(st.tab)}
+                  >
+                    <strong>{st.value}</strong>
+                    <span>{st.label}</span>
+                  </button>
+                ) : (
+                  <div key={st.label} className="ah-stat">
+                    <strong>{st.value}</strong>
+                    <span>{st.label}</span>
+                  </div>
+                )
+              )}
+            </div>
+          </header>
+
+          <div className="ah-tabs" role="tablist" aria-label="Account sections">
+            {tabItems.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === tab.id}
+                className={`ah-tab ${activeTab === tab.id ? 'active' : ''}`}
+                onClick={() => setActiveTab(tab.id)}
+              >
+                <HubIcon name={tab.icon} />
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="ah-panel profile-tab-panel" role="tabpanel">
+            {activeTab === 'profile' && (
+              <form className="ah-form" onSubmit={handleSaveProfile}>
+                <h3 className="ah-form-title">Profile Information</h3>
+
+                {savedNotice && (
+                  <div className="profile-saved-toast">
+                    ✓ Profile updated and saved to your account!
+                  </div>
+                )}
+
+                <div className="ah-row-2">
+                  <div className="ah-field">
+                    <label htmlFor="hub-name">Display Name</label>
+                    <input
+                      id="hub-name"
+                      type="text"
+                      value={nameDraft}
+                      onChange={(e) => setNameDraft(e.target.value)}
+                    />
+                  </div>
+                  <div className="ah-field">
+                    <label htmlFor="hub-phone">Phone Number</label>
+                    <input
+                      id="hub-phone"
+                      type="tel"
+                      inputMode="tel"
+                      autoComplete="tel"
+                      value={phoneDraft}
+                      onChange={(e) => setPhoneDraft(e.target.value)}
+                      placeholder="0917 123 4567"
+                    />
+                    {phoneError && <small className="ah-error">{phoneError}</small>}
+                  </div>
+                </div>
+
+                <div className="ah-field">
+                  <label htmlFor="hub-location">Address</label>
+                  <div className="ah-addr">
+                    <HubIcon name="pin" />
+                    <AddressPicker
+                      value={addressDraft}
+                      onChange={(a) => {
+                        setAddressDraft(a);
+                        setLocationDraft(formatLocation(a));
+                      }}
+                      placeholder={
+                        formatFullAddress(user.address) ||
+                        locationDraft ||
+                        'Choose your address'
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div className="ah-field">
+                  <label htmlFor="hub-bio">Bio / Meetup Preferences</label>
+                  <div className="ah-with-icon">
+                    <HubIcon name="people" />
+                    <textarea
+                      id="hub-bio"
+                      rows={2}
+                      value={bioDraft}
+                      onChange={(e) => setBioDraft(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="ah-form-actions">
+                  {isAdmin && (
+                    <a href="/admin" className="ah-analytics-link">
+                      Go to Analytics
+                    </a>
+                  )}
+                  <button type="submit" className="ah-save">
+                    Save Profile Changes
+                    <HubIcon name="chevron" />
+                  </button>
+                </div>
+              </form>
+            )}
 
           {activeTab === 'listings' && (
             <>
@@ -2284,15 +2876,44 @@ function AccountHubModal({
                 </div>
               ) : (
                 <div className="profile-items-list">
-                  {userListings.map((item) => (
+                  {userListings.map((item) => {
+                    // How many pairs are left (all sizes together) and per size.
+                    const perSize = item.optionStocks || null;
+                    const sizeSum = perSize
+                      ? Object.values(perSize).reduce((a, v) => a + (Number(v) || 0), 0)
+                      : null;
+                    const stockNum = Number(item.stock);
+                    const pairsLeft = Number.isFinite(stockNum)
+                      ? Math.max(0, Math.floor(stockNum))
+                      : sizeSum ?? 1;
+                    const isSoldOut = pairsLeft <= 0;
+                    return (
                     <div key={item.id} className="profile-list-card">
                       <img src={item.image} alt={item.name} />
                       <div className="profile-list-info">
                         <span className="brand-pill">{item.brand}</span>
                         <h4>{item.name}</h4>
                         <p>
-                          {formatPeso(item.price)} • Sizes: {(item.options || []).join(', ')}
+                          {formatPeso(item.price)} • Sizes:{' '}
+                          {(item.options || [])
+                            .map((o) =>
+                              perSize && o in perSize
+                                ? `${o} (${Math.max(0, Number(perSize[o]) || 0)})`
+                                : o
+                            )
+                            .join(', ')}
                         </p>
+                        <span
+                          className={`profile-stock-badge ${
+                            isSoldOut ? 'sold-out' : pairsLeft <= 3 ? 'low' : 'in-stock'
+                          }`}
+                        >
+                          {isSoldOut
+                            ? 'Sold out'
+                            : pairsLeft <= 3
+                              ? `Only ${pairsLeft} left`
+                              : `${pairsLeft} in stock`}
+                        </span>
                       </div>
                       <div className="profile-list-actions">
                         <button
@@ -2314,7 +2935,8 @@ function AccountHubModal({
                         </button>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </>
@@ -2371,46 +2993,8 @@ function AccountHubModal({
             </div>
           )}
 
-          {activeTab === 'orders' && (
-            <>
-              {orders.length === 0 ? (
-                <div className="profile-empty-box">
-                  <p>No orders placed under {user.email} yet.</p>
-                </div>
-              ) : (
-                <div className="profile-items-list">
-                  {orders.map((order) => (
-                    <div key={order.id} className="profile-order-card">
-                      <div className="profile-order-top">
-                        <strong>Order #{order.id}</strong>
-                        <strong>₱{order.total}</strong>
-                      </div>
-                      <div className="profile-order-meta">
-                        <span>{order.date}</span>
-                        <span>• Delivered to {user.name}</span>
-                      </div>
-                      <div className="profile-order-items">
-                        {order.items.map((it, i) => (
-                          <span key={i} className="profile-order-chip">
-                            {it.qty}× {it.name} ({it.selectedOption})
-                          </span>
-                        ))}
-                      </div>
-                      {onRateOrder && (
-                        <button
-                          type="button"
-                          className="pr-rate-btn"
-                          onClick={() => onRateOrder(order)}
-                        >
-                          ★ Review seller (optional)
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </>
-          )}
+          {activeTab === 'orders' && ordersPanel}
+          </div>
         </div>
       </div>
     </div>
@@ -2425,7 +3009,31 @@ const STORAGE_USERS_KEY = 'solesyndicate_users_v1';
 const STORAGE_SESSION_KEY = 'solesyndicate_session_v1';
 const STORAGE_REVIEWS_KEY = 'solesyndicate_seller_reviews_v1';
 // Catalog (non-community) pairs start with this much stock; sales are tracked in this browser.
+// How many sneakers the catalog shows at first, and how many more each "View more" adds.
+const PRODUCTS_PAGE_SIZE = 15;
+
 const DEFAULT_CATALOG_STOCK = 10;
+
+// ---------- Sale banner: built from the real product list ----------
+const SALE_MAX_PCT = 50; // the banner features shoes with up to this much off
+const SALE_ROTATE_MS = 4500; // how often the banner changes to the next sale shoe
+const SALE_MAX_SLIDES = 24;
+
+// Percent off, from the old and new price (falls back to a "-20% OFF" tag).
+function getDiscountPct(p) {
+  const price = Number(p?.price);
+  const was = Number(p?.originalPrice);
+  if (was > price && price > 0) return Math.round((1 - price / was) * 100);
+  const tag = /(\d+)\s*%/.exec(p?.discountTag || '');
+  return tag ? Number(tag[1]) : 0;
+}
+
+// index 0 = main photo; the small card asks for index 1 (a second photo of the same shoe,
+// when the listing has one) and otherwise reuses the main photo.
+function getSaleImage(p, index = 0) {
+  const photos = Array.isArray(p?.images) ? p.images.filter(Boolean) : [];
+  return photos[index] || photos[0] || p?.image || '';
+}
 const STORAGE_SOLD_KEY = 'solesyndicate_catalog_sold_v1';
 const MAX_LISTING_STOCK = 999;
 // Saved ids can come back as numbers or strings (storage / cloud), so compare as text.
@@ -2477,6 +3085,13 @@ const formatMoney = (amount) =>
     maximumFractionDigits: 2
   });
 
+// Peso amount for the Confirm Add to Bag dialog, e.g. ₱5,895.00
+const formatBagPrice = (value) =>
+  `₱${Number(value || 0).toLocaleString('en-PH', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  })}`;
+
 const getOptionTypeName = (optionLabel = 'SELECT SIZE') => {
   const raw = optionLabel.replace(/^SELECT\s+/i, '').toLowerCase();
   return raw.charAt(0).toUpperCase() + raw.slice(1);
@@ -2484,9 +3099,30 @@ const getOptionTypeName = (optionLabel = 'SELECT SIZE') => {
 
 export default function App() {
   const [query, setQuery] = useState('');
+  // Seller opened from the web address (/asd). Typing in the search box lets go of it.
+  const [sellerSlugView, setSellerSlugView] = useState(
+    () => sellerSlugFromPath() || null
+  );
+  const [listingsLoaded, setListingsLoaded] = useState(!isSupabaseConfigured);
   const [headerSearchOpen, setHeaderSearchOpen] = useState(false);
   const [sellerProfile, setSellerProfile] = useState(null);
   const [sellerProfileTab, setSellerProfileTab] = useState('products');
+  // Sale banner: which sale shoe is showing; paused while the mouse is over it
+  const [saleSlide, setSaleSlide] = useState(0);
+  const [salePaused, setSalePaused] = useState(false);
+  const saleCountRef = useRef(0);
+  useEffect(() => {
+    if (salePaused) return undefined;
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      return undefined;
+    }
+    const timer = setInterval(() => {
+      if (document.hidden) return;
+      const total = saleCountRef.current;
+      if (total > 1) setSaleSlide((i) => (i + 1) % total);
+    }, SALE_ROTATE_MS);
+    return () => clearInterval(timer);
+  }, [salePaused]);
   const [soldCounts, setSoldCounts] = useState(() => {
     try {
       return JSON.parse(localStorage.getItem(STORAGE_SOLD_KEY) || '{}') || {};
@@ -2510,7 +3146,12 @@ export default function App() {
   const [sortBy, setSortBy] = useState('featured');
   const [showCart, setShowCart] = useState(false);
   const [checkoutProduct, setCheckoutProduct] = useState(null);
-  const [ordersHubTab, setOrdersHubTab] = useState(null);
+  // Items from the bag that are being checked out together.
+  const [cartCheckoutItems, setCartCheckoutItems] = useState(null);
+  const [cartReviewItems, setCartReviewItems] = useState([]);
+  // After the review popup, open My Orders if the buyer tapped "View My Orders".
+  // Which tab the Profile opens on (Orders live inside the Profile).
+  const [accountHubTab, setAccountHubTab] = useState('profile');
   const [pendingBagItem, setPendingBagItem] = useState(null);
   const [bagToast, setBagToast] = useState('');
   const [activeNav, setActiveNav] = useState('Home');
@@ -2596,22 +3237,98 @@ export default function App() {
     }
   }, [userReviews]);
 
-  // Seed reviews + user-written reviews, keyed by seller name (newest first).
+  // Reviews saved in the database, so a seller sees them on their profile from any device.
+  const [cloudReviews, setCloudReviews] = useState([]);
+  const loadCloudReviews = useCallback(() => {
+    if (!isSupabaseConfigured) return;
+    fetchSellerReviewsFromSupabase()
+      .then((rows) =>
+        setCloudReviews(
+          rows.map((row) => ({
+            id: `cr-${row.id}`,
+            sellerName: row.seller_name,
+            sellerEmail: row.seller_email || '',
+            reviewerName: row.reviewer_name,
+            reviewerEmail: '',
+            rating: row.rating,
+            comment: row.comment || '',
+            ...(row.shoe_title ? { shoeTitle: row.shoe_title } : {}),
+            verifiedPurchase: Boolean(row.verified_purchase),
+            createdAt: new Date(row.created_at).toLocaleDateString('en-US', {
+              month: 'short',
+              day: 'numeric',
+              year: 'numeric'
+            })
+          }))
+        )
+      )
+      .catch(() => {
+        /* reviews saved in this browser still show */
+      });
+  }, []);
+  useEffect(() => {
+    loadCloudReviews();
+    const refresh = () => {
+      if (document.visibilityState === 'visible') loadCloudReviews();
+    };
+    document.addEventListener('visibilitychange', refresh);
+    return () => document.removeEventListener('visibilitychange', refresh);
+  }, [loadCloudReviews]);
+
+  // Seed reviews + saved reviews, keyed by seller name (newest first).
   const sellerReviewsMap = useMemo(() => {
+    const keyOf = (r) =>
+      `${String(r.sellerName).trim().toLowerCase()}|${String(r.reviewerName)
+        .trim()
+        .toLowerCase()}`;
     const map = {};
     for (const [name, list] of Object.entries(INITIAL_SELLER_REVIEWS)) {
       map[name] = [...list];
+    }
+    // Database reviews: skip ones this browser already has, and older repeats.
+    const localKeys = new Set(userReviews.map(keyOf));
+    const seen = new Set();
+    const cloudOnly = cloudReviews.filter((r) => {
+      const k = keyOf(r);
+      if (localKeys.has(k) || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    for (const r of [...cloudOnly].reverse()) {
+      (map[r.sellerName] = map[r.sellerName] || []).unshift(r);
     }
     for (const r of userReviews) {
       (map[r.sellerName] = map[r.sellerName] || []).unshift(r);
     }
     return map;
-  }, [userReviews]);
+  }, [userReviews, cloudReviews]);
+
+  // Every review written by buyers, so a profile can find its own by account email.
+  const allBuyerReviews = useMemo(() => {
+    const keyOf = (r) =>
+      `${String(r.sellerName).trim().toLowerCase()}|${String(r.reviewerName)
+        .trim()
+        .toLowerCase()}`;
+    const localKeys = new Set(userReviews.map(keyOf));
+    const seen = new Set();
+    const cloudOnly = cloudReviews.filter((r) => {
+      const k = keyOf(r);
+      if (localKeys.has(k) || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    return [...userReviews, ...cloudOnly];
+  }, [userReviews, cloudReviews]);
 
   // Real User-to-User Chat Drawer & Conversation Threads
   const [chatThreads, setChatThreads] = useState({});
   const [activeThreadKey, setActiveThreadKey] = useState(null);
   const [isChatDrawerOpen, setIsChatDrawerOpen] = useState(false);
+  // 'list' = all conversations, 'chat' = one open conversation.
+  const [chatView, setChatView] = useState('chat');
+  const [chatFilter, setChatFilter] = useState('all');
+  // When each conversation was last read here, to show unread badges.
+  const [chatReadAt, setChatReadAt] = useState({});
   const [waitingSellerProduct, setWaitingSellerProduct] = useState(null);
   const [chatInput, setChatInput] = useState('');
   const [isSendingMessage, setIsSendingMessage] = useState(false);
@@ -2633,6 +3350,8 @@ export default function App() {
 
   // Sell / List a Product Modal & Form State
   const [showSellModal, setShowSellModal] = useState(false);
+  // True only when a click began on the dark backdrop itself (not inside the form).
+  const sellBackdropPressRef = useRef(false);
   const [pendingOpenSell, setPendingOpenSell] = useState(false);
   const [pendingChatProduct, setPendingChatProduct] = useState(null);
   const [listingToast, setListingToast] = useState('');
@@ -2690,6 +3409,24 @@ export default function App() {
     [userListings, externalCatalog]
   );
 
+  // Every seller who has a pair on the site, by web address. Searching a seller's exact
+  // name (or opening /their-name) shows only that seller's sneakers.
+  const sellerDirectory = useMemo(() => {
+    const map = new Map();
+    allProducts.forEach((p) => {
+      const key = sellerSlug(p.seller?.name);
+      if (key && !map.has(key)) map.set(key, p.seller);
+    });
+    return map;
+  }, [allProducts]);
+  const searchedSellerSlug = sellerDirectory.has(sellerSlug(query))
+    ? sellerSlug(query)
+    : null;
+  const activeSellerSlug = searchedSellerSlug || sellerSlugView;
+  const activeSeller = activeSellerSlug
+    ? sellerDirectory.get(activeSellerSlug) || null
+    : null;
+
   // Best sellers must use the SAME peso-converted data as the catalog and
   // Quick View, otherwise card price and Quick View price disagree.
   const bestSellersPeso = useMemo(() => BEST_SELLERS.map(toPesoProduct), []);
@@ -2744,9 +3481,14 @@ export default function App() {
   const [headerHeight, setHeaderHeight] = useState(125);
   const [reviewOffset, setReviewOffset] = useState(0);
 
-  const [newsletterEmail, setNewsletterEmail] = useState('');
-  const [newsletterConsent, setNewsletterConsent] = useState(false);
-  const [newsletterSubmitted, setNewsletterSubmitted] = useState(false);
+  // Website feedback: members send it from the footer and it shows in the reviews above.
+  const [feedbackRows, setFeedbackRows] = useState([]);
+  const [feedbackRating, setFeedbackRating] = useState(5);
+  const [feedbackText, setFeedbackText] = useState('');
+  const [feedbackBusy, setFeedbackBusy] = useState(false);
+  const [feedbackSent, setFeedbackSent] = useState(false);
+  const [showFeedbackModal, setShowFeedbackModal] = useState(false);
+  const [feedbackError, setFeedbackError] = useState('');
 
   const [showSustainabilityModal, setShowSustainabilityModal] = useState(false);
 
@@ -2770,8 +3512,13 @@ export default function App() {
     if (!isSupabaseConfigured) return undefined;
 
     let cancelled = false;
+    // Performance lab (Part 9): skip a fetch while one is already running, so the
+    // realtime event, focus and visibilitychange cannot stack duplicate requests.
+    let inFlight = false;
 
     const loadAllListings = () => {
+      if (inFlight) return;
+      inFlight = true;
       fetchListingsFromSupabase()
         .then((rows) => {
           if (cancelled) return;
@@ -2789,6 +3536,8 @@ export default function App() {
             setUserListings(rows);
           }
 
+          setListingsLoaded(true);
+
           // Clean up everything that still pointed at a deleted listing.
           if (goneIds.length > 0) {
             setFavorites((prev) => prev.filter((id) => !goneIds.includes(id)));
@@ -2800,15 +3549,23 @@ export default function App() {
         })
         .catch((err) => {
           console.error('Supabase fetch error:', err.message);
+          setListingsLoaded(true);
+        })
+        .finally(() => {
+          inFlight = false;
         });
     };
 
     loadAllListings();
     const unsubscribe = subscribeToListings(loadAllListings);
 
-    // Backup in case live updates are off: check again every 8 seconds and
-    // whenever the tab comes back into view.
-    const timer = setInterval(loadAllListings, 8000);
+    // Backup in case live updates are off. Realtime already pushes changes, so the
+    // backup poll runs every 30 s (was 8 s) and only while the tab is visible.
+    // Also reload whenever the tab comes back into view.
+    const LISTINGS_POLL_MS = 30000;
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') loadAllListings();
+    }, LISTINGS_POLL_MS);
     const onVisible = () => {
       if (document.visibilityState === 'visible') loadAllListings();
     };
@@ -3051,6 +3808,7 @@ export default function App() {
     setQuickViewProduct(null);
     setShowCart(false);
     setChatInput('');
+    setChatView('chat');
 
     if (myEmail === sellerEmail) {
       const matchingBuyerThreads = Object.values(chatThreads).filter(
@@ -3073,6 +3831,19 @@ export default function App() {
 
     const key = buildThreadKey(product.id, myEmail);
     setWaitingSellerProduct(null);
+
+    // If I already have a chat with this same person (any listing, any role),
+    // go back to it instead of opening a new empty one.
+    const existingChat = findExistingThreadWithPerson(
+      chatThreads,
+      myEmail,
+      sellerEmail
+    );
+    if (existingChat) {
+      setActiveThreadKey(existingChat.threadKey);
+      setIsChatDrawerOpen(true);
+      return;
+    }
 
     setChatThreads((prev) => {
       if (prev[key]) return prev;
@@ -3119,6 +3890,8 @@ export default function App() {
     }
 
     const threads = Object.values(chatThreads);
+    setChatView('list');
+    setChatFilter('all');
     if (threads.length > 0) {
       const latest = threads[threads.length - 1];
       setWaitingSellerProduct(null);
@@ -3212,6 +3985,13 @@ export default function App() {
     setIsAccountHydrated(true);
     setAuthModalMode(null);
 
+    // Admin account goes straight to the analytics dashboard. The Supabase
+    // session is already stored, so /admin opens without asking to sign in again.
+    if (!isNewRegistration && cleanEmail === ADMIN_EMAIL) {
+      window.location.assign('/admin');
+      return;
+    }
+
     if (pendingOpenSell) {
       setPendingOpenSell(false);
       setShowSellModal(true);
@@ -3293,8 +4073,6 @@ export default function App() {
     setShowAccountHub(false);
     setShowSellModal(false);
     setShowCart(false);
-    setOrdersHubTab(null);
-
     try {
       localStorage.removeItem(STORAGE_SESSION_KEY);
     } catch {
@@ -3319,6 +4097,51 @@ export default function App() {
       chatMessagesEndRef.current.scrollIntoView({ behavior: 'smooth' });
     }
   }, [isChatDrawerOpen, activeThreadKey, chatThreads]);
+
+  // Unread badges: remember when each conversation was last read on this device.
+  const chatReadStoreKey = `solesyndicate_chat_read:${(currentUser?.email || '')
+    .trim()
+    .toLowerCase()}`;
+  useEffect(() => {
+    if (!currentUser?.email) {
+      setChatReadAt({});
+      return;
+    }
+    let saved = {};
+    try {
+      saved = JSON.parse(localStorage.getItem(chatReadStoreKey) || '{}') || {};
+    } catch {
+      saved = {};
+    }
+    // First time on this device: what is already here counts as read.
+    if (!saved.__start) saved.__start = new Date().toISOString();
+    setChatReadAt(saved);
+    try {
+      localStorage.setItem(chatReadStoreKey, JSON.stringify(saved));
+    } catch {
+      /* storage blocked: badges just reset next visit */
+    }
+  }, [chatReadStoreKey]);
+
+  useEffect(() => {
+    if (!isChatDrawerOpen || chatView !== 'chat' || !activeThreadKey) return;
+    const msgs = chatThreads[activeThreadKey]?.messages || [];
+    const newest = msgs.reduce(
+      (latest, m) => (m.createdAt && m.createdAt > latest ? m.createdAt : latest),
+      ''
+    );
+    if (!newest) return;
+    setChatReadAt((prev) => {
+      if (prev[activeThreadKey] && prev[activeThreadKey] >= newest) return prev;
+      const next = { ...prev, [activeThreadKey]: newest };
+      try {
+        localStorage.setItem(chatReadStoreKey, JSON.stringify(next));
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+  }, [isChatDrawerOpen, chatView, activeThreadKey, chatThreads, chatReadStoreKey]);
 
   useEffect(() => {
     const measureHeader = () => {
@@ -3510,6 +4333,7 @@ export default function App() {
           }
         };
       });
+      return true;
     } catch (err) {
       // Show the problem inside the chat and give the text back so it can be retried.
       if (err.code === 'NO_SESSION') {
@@ -3521,8 +4345,238 @@ export default function App() {
         );
       }
       setChatInput((current) => (current ? current : trimmed));
+      return false;
     } finally {
       setIsSendingMessage(false);
+    }
+  };
+
+  // Accept / cancel a purchase from inside the chat. The answer is posted as a
+  // chat message so both the buyer and the seller see it.
+  const respondToOrder = async (decision, orderNo = '') => {
+    if (!currentUser || isSendingMessage) return;
+    const myName =
+      currentUser.name || currentUser.email.trim().toLowerCase().split('@')[0];
+    const draft = chatInput;
+    const orderText = orderNo ? ` Order ${orderNo}.` : '';
+    const text =
+      decision === 'accept'
+        ? `${ORDER_ACCEPTED_PREFIX} by ${myName}.${orderText} Your pair will be prepared.`
+        : `${ORDER_CANCELLED_PREFIX} by ${myName}.${orderText}`;
+    const sent = await sendChatMessage(text);
+    if (draft) setChatInput(draft); // keep anything already typed
+    // A declined order is closed and its pairs go back into stock.
+    if (sent && decision === 'cancel') await closeDeclinedOrder(orderNo);
+  };
+
+  // The seller declined an order from the chat: close it in the order list and
+  // return the pairs to the product's stock.
+  const closeDeclinedOrder = async (orderNo) => {
+    if (!orderNo) return;
+    const thread = chatThreads[activeThreadKey];
+    const purchase = (thread?.messages || []).find(
+      (m) => isPurchaseMessage(m.text) && extractOrderNumber(m.text) === orderNo
+    );
+    const parsed = purchase ? String(purchase.text).match(PURCHASE_TEXT_RE) : null;
+    let order = {
+      order_number: orderNo,
+      listing_id: thread?.listingId,
+      quantity: parsed ? Number(parsed[2]) : 1,
+      shoe_size: parsed && parsed[3] ? parsed[3] : ''
+    };
+    try {
+      const list = await fetchOrders({ role: 'SELLER', userId: currentUser?.id });
+      const hit = list.find((o) => o.order_number === orderNo);
+      if (hit) {
+        order = hit;
+        try {
+          await transitionOrder({
+            orderId: hit.id,
+            nextStatus: 'CANCELLED',
+            actorRole: 'SELLER',
+            note: 'Seller declined the order'
+          });
+        } catch (err) {
+          console.warn('Order list not updated:', err.message);
+        }
+      }
+    } catch (err) {
+      console.warn('Could not look up the declined order:', err.message);
+    }
+    try {
+      await returnStockForCancelledOrder(order);
+    } catch (err) {
+      console.warn('Could not return the stock:', err.message);
+    }
+  };
+
+  // Seller Center: tell the buyer in the chat that an accepted order was
+  // delivered / not delivered.
+  const postOrderDelivery = async (chatOrder, result) => {
+    if (!currentUser || !chatOrder?.threadKey) return;
+    const thread = chatThreads[chatOrder.threadKey];
+    if (!thread) throw new Error('Could not find this order\'s chat.');
+    const myEmail = currentUser.email.trim().toLowerCase();
+    const myName = currentUser.name || myEmail.split('@')[0];
+    const prefix = {
+      accepted: ORDER_ACCEPTED_PREFIX,
+      delivered: ORDER_DELIVERED_PREFIX,
+      notdelivered: ORDER_NOT_DELIVERED_PREFIX,
+      received: ORDER_RECEIVED_PREFIX,
+      notreceived: ORDER_NOT_RECEIVED_PREFIX,
+      cancelled: ORDER_CANCELLED_PREFIX
+    }[result];
+    const text = `${prefix} by ${myName}. Order ${chatOrder.order_number}.`;
+    const savedRow = await sendMessageInSupabase({
+      listing_id: thread.listingId,
+      listing_name: thread.listingName,
+      listing_image: thread.listingImage,
+      listing_price: thread.listingPrice,
+      seller_email: thread.sellerEmail,
+      seller_name: thread.sellerName,
+      buyer_email: thread.buyerEmail,
+      buyer_name: thread.buyerName,
+      sender_email: myEmail,
+      sender_name: myName,
+      buyer_user_id: thread.buyerUserId,
+      seller_user_id: thread.sellerUserId,
+      message_text: text
+    });
+    const msgObj = {
+      id: savedRow.id,
+      senderEmail: myEmail,
+      senderName: myName,
+      text,
+      time: formatMessageTimestamp(savedRow.created_at),
+      createdAt: savedRow.created_at
+    };
+    setChatThreads((prev) => {
+      const existing = prev[chatOrder.threadKey] || thread;
+      if (existing.messages.some((m) => m.id === msgObj.id)) return prev;
+      return {
+        ...prev,
+        [chatOrder.threadKey]: {
+          ...existing,
+          messages: [...existing.messages, msgObj]
+        }
+      };
+    });
+  };
+
+  // My Orders: the buyer answers "Did you receive this order?" in the chat so
+  // the seller sees it too.
+  const postOrderReceipt = async (order, result) => {
+    // Find the chat this order was made in (the purchase message carries the order number).
+    let threadKey = '';
+    Object.values(chatThreads).forEach((thread) => {
+      if (
+        !threadKey &&
+        (thread.messages || []).some(
+          (m) =>
+            isPurchaseMessage(m.text) &&
+            extractOrderNumber(m.text) === order.order_number
+        )
+      ) {
+        threadKey = thread.threadKey;
+      }
+    });
+    if (!threadKey) throw new Error("Could not find this order's chat.");
+    await postOrderDelivery({ threadKey, order_number: order.order_number }, result);
+    if (result === 'received') {
+      // Offer the optional seller review (it opens on top of the Profile).
+      const title = order.item_snapshot?.title || 'your order';
+      const product = allProducts.find(
+        (x) => String(x.id) === String(order.listing_id)
+      );
+      const targets = product
+        ? getPurchaseReviewTargets([{ ...product, name: title }], currentUser)
+        : [
+            {
+              sellerName: order.seller_name || 'Seller',
+              sellerEmail: '',
+              location: '',
+              shoes: [title]
+            }
+          ];
+      if (targets.length > 0) setPurchaseReviewTargets(targets);
+    }
+  };
+
+  // A buyer cancelled an order: the pairs go back into the product's stock.
+  const returnStockForCancelledOrder = async (order) => {
+    const orderKey = String(order.order_number || order.id || '');
+    if (!orderKey) return;
+
+    // Never give the same order's stock back twice on this device.
+    const STORE_KEY = 'solesyndicate_stock_restored_orders';
+    let done = [];
+    try {
+      done = JSON.parse(localStorage.getItem(STORE_KEY) || '[]');
+    } catch {
+      done = [];
+    }
+    if (done.includes(orderKey)) return;
+    const markDone = () => {
+      try {
+        localStorage.setItem(
+          STORE_KEY,
+          JSON.stringify([...done, orderKey].slice(-500))
+        );
+      } catch {
+        /* storage can be full or blocked; the database still guards against a repeat */
+      }
+    };
+
+    const qty = Math.max(1, Math.floor(Number(order.quantity) || 1));
+    const option = order.shoe_size || '';
+    const listingId = String(order.listing_id || '');
+    const live = allProducts.find((x) => String(x.id) === listingId);
+
+    // Community listing: the database adds the pairs back for everyone. Only change the
+    // screen once the database really did it, so the number never "comes back" wrongly.
+    if (isSupabaseConfigured && (!live || live.isUserListing)) {
+      try {
+        const restored = await restoreListingStockInSupabase(order.order_number);
+        markDone();
+        // false = the database already gave this order's pairs back (or the listing is gone).
+        if (!restored) return;
+      } catch (err) {
+        if (err.message === 'RESTORE_STOCK_NOT_SET_UP') {
+          setListingToast(
+            'Order cancelled, but the stock was not put back. Run supabase/migrations/202612100001_restore_stock.sql in the Supabase SQL Editor.'
+          );
+        } else {
+          console.warn('Could not restore stock in the database:', err.message);
+          setListingToast(`Order cancelled, but the stock was not put back: ${err.message}`);
+        }
+        setTimeout(() => setListingToast(''), 9000);
+        return;
+      }
+    } else {
+      markDone();
+    }
+
+    // Show the new stock on screen right away.
+    if (live && live.isUserListing) {
+      setUserListings((prev) =>
+        prev.map((item) => {
+          if (String(item.id) !== listingId) return item;
+          const optionStocks = item.optionStocks ? { ...item.optionStocks } : null;
+          if (optionStocks && option in optionStocks) {
+            optionStocks[option] = (Number(optionStocks[option]) || 0) + qty;
+          }
+          return {
+            ...item,
+            stock: (Number(item.stock) || 0) + qty,
+            ...(optionStocks ? { optionStocks } : {})
+          };
+        })
+      );
+    } else if (live) {
+      setSoldCounts((prev) => ({
+        ...prev,
+        [live.id]: Math.max(0, (prev[live.id] || 0) - qty)
+      }));
     }
   };
 
@@ -3575,38 +4629,66 @@ export default function App() {
 
   // After checkout, drop a "<buyer> purchased <shoe>" message into the
   // seller's chat thread for every item, so the seller sees it in Messages.
-  const postPurchaseMessages = async (purchasedItems, buyer) => {
+  const postPurchaseMessages = async (purchasedItems, buyer, placedOrders = []) => {
     if (!buyer?.email || !Array.isArray(purchasedItems)) return;
 
     const myEmail = buyer.email.trim().toLowerCase();
     const myName = buyer.name || myEmail.split('@')[0];
 
-    for (const item of purchasedItems) {
+    // Local copy so several items from the same seller land in one chat.
+    const localThreads = { ...chatThreads };
+
+    for (const [itemIndex, item] of purchasedItems.entries()) {
       const seller = getProductSeller(item);
       const sellerEmail = (item.ownerEmail || 'concierge@solesyndicate.com')
         .trim()
         .toLowerCase();
       if (sellerEmail === myEmail) continue; // don't message yourself
 
-      const key = buildThreadKey(item.id, myEmail);
       const sizeText = item.selectedOption ? `, ${item.selectedOption}` : '';
       const text = `🛍️ ${myName} purchased ${item.name} (${item.qty} pair${
         item.qty > 1 ? 's' : ''
-      }${sizeText}) for ${formatPeso(item.price * item.qty)}.`;
+      }${sizeText}) for ${formatPeso(item.price * item.qty)}.${
+        placedOrders[itemIndex]?.order_number
+          ? ` Order ${placedOrders[itemIndex].order_number}.`
+          : ''
+      }`;
 
-      const baseThread = {
-        threadKey: key,
-        listingId: String(item.id),
-        listingName: item.name,
-        listingImage: item.image,
-        listingPrice: item.price,
-        sellerEmail,
-        sellerName: seller.name,
-        sellerUserId: item.ownerId || null,
-        buyerEmail: myEmail,
-        buyerName: myName,
-        buyerUserId: buyer.id || null
-      };
+      // Use the chat I already have with this seller, if any.
+      const existingChat = findExistingThreadWithPerson(
+        localThreads,
+        myEmail,
+        sellerEmail
+      );
+      const baseThread = existingChat
+        ? {
+            threadKey: existingChat.threadKey,
+            listingId: existingChat.listingId,
+            listingName: existingChat.listingName,
+            listingImage: existingChat.listingImage,
+            listingPrice: existingChat.listingPrice,
+            sellerEmail: existingChat.sellerEmail,
+            sellerName: existingChat.sellerName,
+            sellerUserId: existingChat.sellerUserId,
+            buyerEmail: existingChat.buyerEmail,
+            buyerName: existingChat.buyerName,
+            buyerUserId: existingChat.buyerUserId
+          }
+        : {
+            threadKey: buildThreadKey(item.id, myEmail),
+            listingId: String(item.id),
+            listingName: item.name,
+            listingImage: item.image,
+            listingPrice: item.price,
+            sellerEmail,
+            sellerName: seller.name,
+            sellerUserId: item.ownerId || null,
+            buyerEmail: myEmail,
+            buyerName: myName,
+            buyerUserId: buyer.id || null
+          };
+      const key = baseThread.threadKey;
+      if (!localThreads[key]) localThreads[key] = { ...baseThread, messages: [] };
 
       try {
         const savedRow = await sendMessageInSupabase({
@@ -3614,10 +4696,10 @@ export default function App() {
           listing_name: baseThread.listingName,
           listing_image: baseThread.listingImage,
           listing_price: baseThread.listingPrice,
-          seller_email: sellerEmail,
+          seller_email: baseThread.sellerEmail,
           seller_name: baseThread.sellerName,
-          buyer_email: myEmail,
-          buyer_name: myName,
+          buyer_email: baseThread.buyerEmail,
+          buyer_name: baseThread.buyerName,
           sender_email: myEmail,
           sender_name: myName,
           buyer_user_id: baseThread.buyerUserId,
@@ -3632,6 +4714,11 @@ export default function App() {
           text,
           time: formatMessageTimestamp(savedRow.created_at),
           createdAt: savedRow.created_at
+        };
+
+        localThreads[key] = {
+          ...localThreads[key],
+          messages: [...(localThreads[key].messages || []), msgObj]
         };
 
         setChatThreads((prev) => {
@@ -3764,6 +4851,22 @@ export default function App() {
     }
   }, [qvImageIndex, quickViewProduct]);
 
+  // Load the website feedback that shows in the reviews section.
+  useEffect(() => {
+    if (!isSupabaseConfigured) return undefined;
+    let cancelled = false;
+    fetchSiteFeedbackFromSupabase()
+      .then((rows) => {
+        if (!cancelled) setFeedbackRows(rows);
+      })
+      .catch(() => {
+        /* the seller testimonials still show */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // One login, not two: a member who is already signed in with Google but has no Supabase
   // login yet (signed in before this existed) gets it linked automatically. Google confirms
   // them in the background; if the browser will not do that silently, the one-click Google
@@ -3830,8 +4933,16 @@ export default function App() {
       const matchesWishlist = !wishlistOnly || hasFav(favorites, p.id);
       const matchesGenderFilter = matchesGender(p, genderFilter);
       const q = query.trim().toLowerCase();
+      // A seller view keeps only that seller's pairs.
+      if (
+        activeSellerSlug &&
+        sellerSlug(p.seller?.name) !== activeSellerSlug
+      ) {
+        return false;
+      }
       const matchesQuery =
         !q ||
+        sellerSlug(q) === searchedSellerSlug ||
         p.name.toLowerCase().includes(q) ||
         p.brand.toLowerCase().includes(q) ||
         p.subtitle.toLowerCase().includes(q) ||
@@ -3855,7 +4966,19 @@ export default function App() {
     } else if (sortBy === 'reviews') {
       sorted.sort((a, b) => b.reviews - a.reviews);
     }
-    return sorted;
+
+    // Sold-out pairs always go to the bottom (the order inside each group stays the same).
+    const isSoldOut = (p) => {
+      if (p.isUserListing) {
+        const n = Number(p.stock);
+        return Number.isFinite(n) ? n <= 0 : false;
+      }
+      return DEFAULT_CATALOG_STOCK - (soldCounts[p.id] || 0) <= 0;
+    };
+    return [
+      ...sorted.filter((p) => !isSoldOut(p)),
+      ...sorted.filter((p) => isSoldOut(p))
+    ];
   }, [
     allProducts,
     category,
@@ -3863,8 +4986,20 @@ export default function App() {
     wishlistOnly,
     favorites,
     query,
-    sortBy
+    sortBy,
+    soldCounts,
+    activeSellerSlug,
+    searchedSellerSlug
   ]);
+
+  // Show the first 15 sneakers, then 15 more each time "View more" is pressed.
+  // It starts over at 15 whenever the search, filters or sorting change.
+  const [visibleCount, setVisibleCount] = useState(PRODUCTS_PAGE_SIZE);
+  useEffect(() => {
+    setVisibleCount(PRODUCTS_PAGE_SIZE);
+  }, [category, genderFilter, wishlistOnly, query, sortBy, activeSellerSlug]);
+  const visibleProducts = shown.slice(0, visibleCount);
+  const hiddenCount = Math.max(0, shown.length - visibleProducts.length);
 
   const toggleFavorite = (id) => {
     setFavorites((prev) =>
@@ -3892,13 +5027,53 @@ export default function App() {
     setShoeSizes((prev) => prev.filter((entry) => entry.label !== label));
   };
 
+  // Leave the seller view (and the search that opened it) and show everything again.
+  const resetSellerView = () => {
+    setSellerSlugView(null);
+    setQuery('');
+  };
+
   const resetFilters = () => {
     setCategory('All');
     setGenderFilter('All');
     setWishlistOnly(false);
     setSortBy('featured');
     setQuery('');
+    setSellerSlugView(null);
   };
+
+  // Keep the web address in step with the seller on screen: /asd while only asd's
+  // sneakers show, back to / when the view is cleared.
+  useEffect(() => {
+    const want = activeSellerSlug ? `/${activeSellerSlug}` : '/';
+    if (window.location.pathname !== want) {
+      window.history.replaceState(
+        null,
+        '',
+        want + window.location.search + window.location.hash
+      );
+    }
+  }, [activeSellerSlug]);
+
+  // Opened straight from /asd: once the intro has finished loading, go to the sneakers.
+  useEffect(() => {
+    if (!sellerSlugView) return undefined;
+    let tries = 0;
+    let after;
+    const timer = setInterval(() => {
+      tries += 1;
+      const locked = document.documentElement.hasAttribute('data-locked');
+      if (locked && tries < 100) return;
+      clearInterval(timer);
+      after = setTimeout(() => scrollToSection('catalog-storefront'), 600);
+    }, 150);
+    return () => {
+      clearInterval(timer);
+      clearTimeout(after);
+    };
+    // only for the address the page was opened with
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const scrollToSection = (sectionId, filterCat = null) => {
     if (filterCat) {
@@ -4015,6 +5190,7 @@ export default function App() {
   // One review per reviewer per seller (writing again updates it).
   const handleSubmitReview = ({
     sellerName,
+    sellerEmail = '',
     rating,
     comment,
     shoeTitle,
@@ -4036,6 +5212,7 @@ export default function App() {
       {
         id: `ur-${Date.now()}`,
         sellerName,
+        sellerEmail: String(sellerEmail || '').trim().toLowerCase(),
         reviewerName,
         reviewerEmail: email,
         rating: stars,
@@ -4052,15 +5229,50 @@ export default function App() {
         (r) => !(r.reviewerEmail === email && r.sellerName === sellerName)
       )
     ]);
+
+    // Save it to the seller's profile in the database (shows for everyone).
+    if (isSupabaseConfigured) {
+      saveSellerReviewToSupabase({
+        sellerName,
+        sellerEmail,
+        reviewerName,
+        reviewerEmail: email,
+        rating: stars,
+        comment: text.slice(0, 400),
+        shoeTitle,
+        verifiedPurchase
+      })
+        .then(() => {
+          loadCloudReviews();
+        })
+        .catch((err) => {
+          const msg = String(err?.message || '');
+          const notSetUp = /seller_reviews|submit_seller_review|schema cache|does not exist|could not find/i.test(msg);
+          setBagToast(
+            notSetUp
+              ? "Review saved on this device only. Run supabase/migrations/202612100001_seller_reviews.sql in the Supabase SQL Editor so the seller can see it."
+              : `Review saved on this device only: ${msg}`
+          );
+          setTimeout(() => setBagToast(''), 9000);
+        });
+    }
     return { ok: true };
   };
 
   const handleDeleteReview = (reviewId) => {
     if (!currentUser) return;
     const email = currentUser.email.trim().toLowerCase();
+    const target = userReviews.find(
+      (r) => r.id === reviewId && r.reviewerEmail === email
+    );
     setUserReviews((prev) =>
       prev.filter((r) => !(r.id === reviewId && r.reviewerEmail === email))
     );
+    if (target && isSupabaseConfigured) {
+      deleteSellerReviewFromSupabase(email, target.sellerName)
+        .then(loadCloudReviews)
+        .catch((err) => console.warn('Could not remove the review:', err.message));
+    }
   };
 
   const handlePublishListing = async (e) => {
@@ -4143,16 +5355,47 @@ export default function App() {
         ? photoAiScan.verifiedAiBadge
         : false;
 
-      if (isSupabaseConfigured && shoePhotos.length > 0) {
+      if (
+        (isSupabaseConfigured || isCloudinaryUploadReady) &&
+        shoePhotos.length > 0
+      ) {
         const uploaded = [];
+        let cloudinaryProblem = '';
         for (const ph of shoePhotos.slice(0, MAX_LISTING_PHOTOS)) {
           // Photos that are already saved with the listing have no new file to upload.
-          const publicUrl = ph.file
-            ? await uploadSneakerImageToSupabase(ph.file)
-            : null;
+          let publicUrl = null;
+          if (ph.file) {
+            // 1) Cloudinary (the main home for product photos)
+            if (isCloudinaryUploadReady) {
+              try {
+                publicUrl = await uploadProductImageToCloudinary(
+                  ph.file.size <= CLOUDINARY_MAX_UPLOAD_BYTES
+                    ? ph.file
+                    : ph.preview
+                );
+              } catch (err) {
+                cloudinaryProblem = err?.message || 'unknown error';
+                console.error(
+                  'Cloudinary upload failed, using Supabase storage instead:',
+                  err
+                );
+              }
+            }
+            // 2) Backup: Supabase storage, so publishing never gets stuck
+            if (!publicUrl && isSupabaseConfigured) {
+              publicUrl = await uploadSneakerImageToSupabase(ph.file);
+            }
+          }
           uploaded.push(publicUrl || ph.preview);
         }
         finalImages = uploaded;
+        if (cloudinaryProblem) {
+          // Publishing still works (backup storage), but say why nothing reached Cloudinary.
+          setListingToast(
+            `Photo saved to backup storage, not Cloudinary: ${cloudinaryProblem}`
+          );
+          setTimeout(() => setListingToast(''), 9000);
+        }
       }
 
       if (finalImages.length === 0) finalImages = [DEFAULT_SHOE_PREVIEW];
@@ -4189,9 +5432,7 @@ export default function App() {
         gender: shoeGender,
         specs: [
           `Gender: ${shoeGender}`,
-          `Condition: ${shoeCondition.trim() || 'Excellent / Deadstock'}`,
-          `Seller Location: ${sellerLocation}`,
-          `Listed by: ${sellerName}`
+          `Condition: ${shoeCondition.trim() || 'Excellent / Deadstock'}`
         ],
         optionLabel: 'SELECT SIZE',
         options: finalSizes.map((entry) => entry.label),
@@ -4201,7 +5442,7 @@ export default function App() {
         price: salePrice,
         originalPrice: salePct ? numericPrice : undefined,
         discountTag: salePct ? `-${salePct}% OFF` : undefined,
-        badge: hasVerifiedAiBadge ? 'VERIFIED AI' : 'SELLER LISTING',
+        badge: 'SELLER LISTING',
         stock: stockCount,
         rating: 0,
         reviews: 0,
@@ -4257,11 +5498,7 @@ export default function App() {
 
       resetFilters();
       scrollToSection('catalog-storefront', 'All');
-      setListingToast(
-        hasVerifiedAiBadge
-          ? `Listed "${savedProduct.name}" with Verified AI badge!`
-          : `Listed "${savedProduct.name}" (AI-generated photo detected — listed without Verified AI badge).`
-      );
+      setListingToast(`Listed "${savedProduct.name}"!`);
       setTimeout(() => setListingToast(''), 5500);
     } catch (err) {
       if (err.code === 'NO_SESSION') {
@@ -4317,6 +5554,14 @@ export default function App() {
       setListingToast(err.message || 'Unable to delete listing.');
       setTimeout(() => setListingToast(''), 4500);
     }
+  };
+
+  // Close the checkout sheet. (No review pop-up after an order; reviews are
+  // still available from Order History > "Review seller".)
+  const closeCheckoutSheet = () => {
+    setCartReviewItems([]);
+    setCheckoutProduct(null);
+    setCartCheckoutItems(null);
   };
 
   // ---------- Stock: every pair has a limit; sellers set it, sales use it up ----------
@@ -4423,16 +5668,17 @@ export default function App() {
       closeChatOnConfirm,
       ...shoe
     } = pendingBagItem;
+    // Grab the photo and the bag icon now, before the confirm window closes.
+    const flyImg = document.querySelector('.bag-confirm-img');
+    const flyBag = document.querySelector('.bag-pill-btn');
     const added = add(shoe, pendingQuantity, shoe.selectedSize);
+    if (added) flyToBag(flyImg, flyBag);
     setPendingBagItem(null);
     if (!added) return;
 
     if (closeQuickViewOnConfirm) closeQuickView();
     if (closeChatOnConfirm) setIsChatDrawerOpen(false);
 
-    const itemName = shoe.name || shoe.title || 'Sneaker';
-    setBagToast(`Added "${itemName}" to your bag`);
-    setTimeout(() => setBagToast(''), 2500);
   };
 
   const updateCartQty = (cartKey, delta) => {
@@ -4600,16 +5846,72 @@ export default function App() {
     }
   };
 
-  const handleNewsletterSubmit = (e) => {
-    e.preventDefault();
-    if (!newsletterEmail.trim()) return;
-    setNewsletterSubmitted(true);
-    setNewsletterEmail('');
+  // Close the feedback pop-up; the next time it opens it starts with a fresh form.
+  const closeFeedbackModal = () => {
+    setShowFeedbackModal(false);
+    setFeedbackSent(false);
+    setFeedbackError('');
   };
 
+  useEffect(() => {
+    if (!showFeedbackModal) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') closeFeedbackModal();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // closeFeedbackModal only sets state
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showFeedbackModal]);
+
+  const handleFeedbackSubmit = async (e) => {
+    e.preventDefault();
+    if (!currentUser) {
+      setAuthModalMode('login');
+      return;
+    }
+    const message = feedbackText.trim().replace(/\s+/g, ' ');
+    if (message.length < 5) {
+      setFeedbackError('Please write at least a few words.');
+      return;
+    }
+    setFeedbackBusy(true);
+    setFeedbackError('');
+    try {
+      await saveSiteFeedbackToSupabase({
+        name: currentUser.name || currentUser.email.split('@')[0],
+        email: currentUser.email,
+        rating: feedbackRating,
+        message
+      });
+      const rows = await fetchSiteFeedbackFromSupabase().catch(() => null);
+      if (rows) setFeedbackRows(rows);
+      setReviewOffset(0);
+      setFeedbackText('');
+      setFeedbackSent(true);
+    } catch (err) {
+      setFeedbackError(err.message || 'Could not send your feedback.');
+    } finally {
+      setFeedbackBusy(false);
+    }
+  };
+
+  // Feedback cards first (newest on top), then the seller testimonials.
+  const allReviews = [
+    ...feedbackRows.map((row, i) => ({
+      id: `feedback-${row.id}`,
+      theme: i % 2 === 0 ? 'dark' : 'light',
+      title: `"${FEEDBACK_TITLES[row.rating] || 'WEBSITE FEEDBACK'}"`,
+      body: `"${row.message}"`,
+      author: `${String(row.author_name || 'MEMBER').toUpperCase()} • WEBSITE FEEDBACK (★ ${Number(
+        row.rating
+      ).toFixed(1)})`
+    })),
+    ...CUSTOMER_REVIEWS
+  ];
   const visibleReviews = [
-    CUSTOMER_REVIEWS[reviewOffset % CUSTOMER_REVIEWS.length],
-    CUSTOMER_REVIEWS[(reviewOffset + 1) % CUSTOMER_REVIEWS.length]
+    allReviews[reviewOffset % allReviews.length],
+    allReviews[(reviewOffset + 1) % allReviews.length]
   ];
 
   const savedCount = allProducts.filter((p) => hasFav(favorites, p.id)).length;
@@ -4618,11 +5920,47 @@ export default function App() {
     category !== 'All' ||
     genderFilter !== 'All' ||
     wishlistOnly ||
-    query.trim() !== '';
+    query.trim() !== '' ||
+    Boolean(activeSellerSlug);
 
   const activeThreadsList = Object.values(chatThreads);
   const activeThread = activeThreadKey ? chatThreads[activeThreadKey] : null;
   const myEmailLower = (currentUser?.email || '').trim().toLowerCase();
+
+  // ---- Conversation list (the "all chats" screen) ----
+  const threadOtherName = (t) =>
+    t.sellerEmail === myEmailLower ? t.buyerName : t.sellerName;
+  const threadOtherEmail = (t) =>
+    t.sellerEmail === myEmailLower ? t.buyerEmail : t.sellerEmail;
+  const threadLastMessage = (t) =>
+    (t.messages || [])[(t.messages || []).length - 1] || null;
+  const threadUnreadCount = (t) => {
+    const readAt = chatReadAt[t.threadKey] || chatReadAt.__start || '';
+    return (t.messages || []).filter(
+      (m) =>
+        m.senderEmail !== myEmailLower &&
+        m.createdAt &&
+        m.createdAt > readAt
+    ).length;
+  };
+  const sortedChatThreads = [...activeThreadsList].sort((a, b) =>
+    String(threadLastMessage(b)?.createdAt || '').localeCompare(
+      String(threadLastMessage(a)?.createdAt || '')
+    )
+  );
+  const chatListThreads = sortedChatThreads.filter((t) => {
+    if (chatFilter === 'unread') return threadUnreadCount(t) > 0;
+    return true;
+  });
+  const totalUnreadChats = activeThreadsList.reduce(
+    (sum, t) => sum + threadUnreadCount(t),
+    0
+  );
+  const openChatThread = (threadKey) => {
+    setWaitingSellerProduct(null);
+    setActiveThreadKey(threadKey);
+    setChatView('chat');
+  };
   const isCurrentUserSellerInThread =
     activeThread && activeThread.sellerEmail === myEmailLower;
   const chatCounterpartName = activeThread
@@ -4649,6 +5987,24 @@ export default function App() {
         options: ['US 9']
       }
     : waitingSellerProduct;
+
+  // Sale banner: every shoe in the product list that is on sale (up to SALE_MAX_PCT off),
+  // still in stock and has a photo. Biggest discount first.
+  const saleProducts = allProducts
+    .filter((p) => {
+      const pct = getDiscountPct(p);
+      return pct > 0 && pct <= SALE_MAX_PCT && getSaleImage(p) && stockOf(p) > 0;
+    })
+    .sort((a, b) => getDiscountPct(b) - getDiscountPct(a))
+    .slice(0, SALE_MAX_SLIDES);
+  saleCountRef.current = saleProducts.length;
+  const saleIdx = saleProducts.length ? saleSlide % saleProducts.length : 0;
+  const saleMain = saleProducts[saleIdx] || null;
+  // The small card shows the SAME shoe as the big photo, so they always match.
+  const saleNext = saleMain;
+  const saleMaxPct = saleProducts.length
+    ? Math.max(...saleProducts.map(getDiscountPct))
+    : SALE_MAX_PCT;
 
   return (
     <div
@@ -4681,8 +6037,8 @@ export default function App() {
           {[
             { label: 'Home', target: 'top-hero', cat: null },
             { label: 'Special Deals', target: 'kids-promo-section', cat: null },
+            { label: 'AI Scan', target: 'sustainability-section', cat: null },
             { label: 'Collection', target: 'catalog-storefront', cat: 'All' },
-            { label: 'About Us', target: 'sustainability-section', cat: null },
             { label: 'Contact Us', target: 'footer-contact', cat: null }
           ].map((item) => {
             const shownActive =
@@ -4724,7 +6080,10 @@ export default function App() {
                 ref={headerSearchInputRef}
                 type="text"
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onChange={(e) => {
+                  setSellerSlugView(null);
+                  setQuery(e.target.value);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Escape') setHeaderSearchOpen(false);
                 }}
@@ -4776,26 +6135,13 @@ export default function App() {
 
           <button
             type="button"
-            className="inbox-pill-btn"
-            aria-label={`Messages (${activeThreadsList.length})`}
-            onClick={openMessagesInbox}
-          >
-            <Message2 solid color="#111111" size={21} />
-            {activeThreadsList.length > 0 && (
-              <span className="inbox-pill-count">
-                {activeThreadsList.length}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
             className={`saved-pill-btn ${wishlistOnly ? 'active' : ''}`}
             aria-label={`Saved items (${savedCount})`}
             onClick={() => {
               setCategory('All');
               setGenderFilter('All');
               setQuery('');
+              setSellerSlugView(null);
               // The heart only ever opens the wishlist. Clicking it again keeps you
               // here; use the "Saved Items Only" switch in the filters to go back.
               if (!wishlistOnly) {
@@ -4833,21 +6179,23 @@ export default function App() {
             <button
               type="button"
               className="auth-user-pill"
-              onClick={() => setShowAccountHub(true)}
+              onClick={() => {
+                setAccountHubTab('profile');
+                setShowAccountHub(true);
+              }}
               aria-label={`Account: ${currentUser.name}`}
               title={`Signed in as ${currentUser.email}`}
             >
-              {currentUser.avatar ? (
-                <img
-                  src={currentUser.avatar}
-                  alt={currentUser.name}
-                  className="auth-user-pill-avatar"
-                />
-              ) : (
-                <span className="auth-user-pill-initials">
-                  {getInitials(currentUser.name)}
-                </span>
-              )}
+              <ProfileImage
+                src={currentUser.avatar}
+                alt={currentUser.name}
+                className="auth-user-pill-avatar"
+                fallback={
+                  <span className="auth-user-pill-initials">
+                    {getInitials(currentUser.name)}
+                  </span>
+                }
+              />
               {currentUser.emailVerified && (
                 <span className="auth-verified-dot" />
               )}
@@ -4911,22 +6259,26 @@ export default function App() {
                       className="bs-media"
                       onClick={() => openQuickView(item)}
                     >
-                      {item.badge && <span className="bs-tag">{item.badge}</span>}
-                      <button
-                        type="button"
-                        className={`bs-heart-btn ${isFav ? 'active' : ''}`}
-                        aria-label="Save item"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleFavorite(item.id);
-                        }}
-                      >
-                        {isFav ? (
-                          <Heart solid color="#e11d48" size={17} />
-                        ) : (
-                          <Heart color="#18181b" size={17} />
-                        )}
-                      </button>
+                      {item.badge && item.badge !== 'VERIFIED AI' && (
+                        <span className="bs-tag">{item.badge}</span>
+                      )}
+                      {!isOwnListing(item) && (
+                        <button
+                          type="button"
+                          className={`bs-heart-btn ${isFav ? 'active' : ''}`}
+                          aria-label="Save item"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleFavorite(item.id);
+                          }}
+                        >
+                          {isFav ? (
+                            <Heart solid color="#e11d48" size={17} />
+                          ) : (
+                            <Heart color="#18181b" size={17} />
+                          )}
+                        </button>
+                      )}
                       <img
                         src={item.image}
                         alt={item.name}
@@ -4962,48 +6314,76 @@ export default function App() {
           </div>
         </section>
 
-        <section id="kids-promo-section" className="kids-banner">
+        <section
+          id="kids-promo-section"
+          className="kids-banner"
+          onMouseEnter={() => setSalePaused(true)}
+          onMouseLeave={() => setSalePaused(false)}
+        >
           <div className="kids-banner-inner">
             <div className="kids-banner-left scroll-up-item" data-scroll-up>
-              <h2>20% Off Kids Styles</h2>
-              <p>
-                Exclusive youth sizing across top sneaker brands with code{' '}
-                <strong>STRIDE20</strong>.
-              </p>
+              <h2>Up to {saleMaxPct}% Off Sale Shoes</h2>
+              <p>Big markdowns on authentic sneakers from top brands.</p>
               <button
                 type="button"
                 className="ryst-pill-btn dark"
-                onClick={() =>
-                  scrollToSection('catalog-storefront', 'Kids Collection')
-                }
+                onClick={() => scrollToSection('catalog-storefront', 'All')}
               >
-                SHOP KIDS
+                SHOP SALE
               </button>
             </div>
 
             <div className="kids-banner-center scroll-up-item" data-scroll-up>
-              <img
-                src="https://images.unsplash.com/photo-1595950653106-6c9ebd614d3a?auto=format&fit=crop&w=900&q=85"
-                alt="Nike Air Force 1 Pastel Kids"
-                className="kids-pair-img"
-              />
+              {saleMain ? (
+                <div className="kids-pair-wrap" key={saleMain.id}>
+                  <img
+                    src={getSaleImage(saleMain)}
+                    alt={saleMain.name}
+                    className="kids-pair-img sale-swap"
+                    onClick={() => openQuickView(saleMain)}
+                  />
+                </div>
+              ) : (
+                <img
+                  src="https://images.unsplash.com/photo-1595950653106-6c9ebd614d3a?auto=format&fit=crop&w=900&q=85"
+                  alt="Nike Air Force 1 Pastel Kids"
+                  className="kids-pair-img"
+                />
+              )}
             </div>
 
             <div className="kids-banner-right scroll-up-item" data-scroll-up>
-              <div
-                className="kids-mini-sale-card"
-                onClick={() => openQuickView(bestSellersPeso[3])}
-              >
-                <span className="sale-yellow-tag">-20%</span>
-                <img
-                  src="https://images.unsplash.com/photo-1542291026-7eec264c27ff?auto=format&fit=crop&w=600&q=85"
-                  alt="Kids Crimson Runner"
-                />
-                <div className="kids-mini-caption">
-                  <span>YOUTH EDITION</span>
-                  <span>{formatPeso(bestSellersPeso[3].price)}</span>
+              {saleNext ? (
+                <div
+                  className="kids-mini-sale-card sale-swap"
+                  key={saleNext.id}
+                  onClick={() => openQuickView(saleNext)}
+                >
+                  <span className="sale-yellow-tag">
+                    -{getDiscountPct(saleNext)}% OFF
+                  </span>
+                  <img src={getSaleImage(saleNext, 1)} alt={saleNext.name} />
+                  <div className="kids-mini-caption">
+                    <span>SALE PICK</span>
+                    <span>{formatPeso(saleNext.price)}</span>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div
+                  className="kids-mini-sale-card"
+                  onClick={() => openQuickView(bestSellersPeso[3])}
+                >
+                  <span className="sale-yellow-tag">UP TO 50%</span>
+                  <img
+                    src="https://images.unsplash.com/photo-1542291026-7eec264c27ff?auto=format&fit=crop&w=600&q=85"
+                    alt="Crimson Runner"
+                  />
+                  <div className="kids-mini-caption">
+                    <span>SALE PICK</span>
+                    <span>{formatPeso(bestSellersPeso[3].price)}</span>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </section>
@@ -5066,32 +6446,46 @@ export default function App() {
         <section id="sustainability-section" className="sustain-banner">
           <div className="sustain-banner-inner">
             <div className="sustain-left scroll-up-item" data-scroll-up>
-              <h2>Committed to Sustainability</h2>
+              <span className="sustain-ai-badge">SOLE SYNDICATE AI FEATURE</span>
+              <h2>Authenticity, One Scan Away.</h2>
               <p>
-                Featuring recycled uppers, bio-based EVA midsoles, and verified
-                circular footwear programs across all our partner brands.
+                Instantly scan your sneakers with our AI-powered shoe
+                authentication system to check whether they&apos;re authentic
+                or potentially counterfeit.
               </p>
+              <div className="sustain-ai-feature">
+                <span>AI-Powered Shoe Scanner</span>
+              </div>
+              <small className="sustain-ai-tagline">
+                VERIFY BEFORE YOU BUY. SCAN WITH CONFIDENCE.
+              </small>
             </div>
 
             <div className="sustain-center scroll-up-item" data-scroll-up>
               <img
-                src="https://images.unsplash.com/photo-1587563871167-1ee9c731aefb?auto=format&fit=crop&w=900&q=85"
-                alt="Recycled Trail Runner"
+                src={aiScanBanner}
+                alt="Phone scanning a sneaker with an authentic check mark"
                 className="sustain-shoe-img"
               />
             </div>
 
             <div className="sustain-right scroll-up-item" data-scroll-up>
               <p className="sustain-note">
-                Every pair ships in 100% post-consumer recycled packaging with
-                verified authenticity documentation.
+                Snap the shoe and its size tag, and get a REAL or FAKE result
+                with a confidence score in seconds.
               </p>
               <button
                 type="button"
                 className="sustain-read-btn"
-                onClick={() => setShowSustainabilityModal(true)}
+                onClick={() => {
+                  if (currentUser) {
+                    window.dispatchEvent(new Event('open-ai-scanner'));
+                  } else {
+                    setAuthModalMode('login');
+                  }
+                }}
               >
-                READ IMPACT REPORT
+                TRY THE AI SCANNER
               </button>
             </div>
           </div>
@@ -5112,17 +6506,84 @@ export default function App() {
               </div>
             )}
 
+            {activeSellerSlug && (
+              <div className="seller-view-banner" role="status">
+                {activeSeller ? (
+                  <>
+                    <div className="seller-view-who">
+                      <ProfileImage
+                        src={activeSeller.avatar}
+                        alt={activeSeller.name}
+                        className="seller-mini-avatar"
+                        fallback={
+                          <span className="seller-mini-initials">
+                            {getInitials(activeSeller.name)}
+                          </span>
+                        }
+                      />
+                      <div className="seller-view-text">
+                        <strong>Showing only {activeSeller.name}</strong>
+                        <span>
+                          {shown.length} {shown.length === 1 ? 'pair' : 'pairs'}
+                          {activeSeller.location
+                            ? ` · ${activeSeller.location}`
+                            : ''}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="seller-view-actions">
+                      <button
+                        type="button"
+                        className="seller-view-btn"
+                        onClick={() => openSellerProfile(activeSeller)}
+                      >
+                        View profile
+                      </button>
+                      <button
+                        type="button"
+                        className="seller-view-btn solid"
+                        onClick={resetSellerView}
+                      >
+                        Show all sneakers
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="seller-view-text">
+                      <strong>
+                        {listingsLoaded
+                          ? `No seller found for "${activeSellerSlug}"`
+                          : 'Looking for this seller...'}
+                      </strong>
+                    </div>
+                    <div className="seller-view-actions">
+                      <button
+                        type="button"
+                        className="seller-view-btn solid"
+                        onClick={resetSellerView}
+                      >
+                        Show all sneakers
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
             <div className="catalog-topbar">
               <div>
                 <h2 className="catalog-heading">
                   {wishlistOnly
                     ? 'Saved Wishlist'
+                    : activeSeller
+                    ? `${activeSeller.name}'s Sneakers`
                     : category === 'All'
                     ? 'All Verified Sneakers'
                     : category}
                 </h2>
                 <p className="catalog-count">
-                  Showing {shown.length} of {allProducts.length} styles
+                  Showing {visibleProducts.length} of {allProducts.length} styles
                   {userListings.length > 0 &&
                     ` (${userListings.length} community seller ${
                       userListings.length === 1 ? 'listing' : 'listings'
@@ -5133,21 +6594,17 @@ export default function App() {
               <div className="catalog-right-controls">
                 <div className="sort-control">
                   <span className="sort-label">SORT BY</span>
-                  <div className="sort-select-wrap">
-                    <select
-                      className="sort-select"
-                      value={sortBy}
-                      onChange={(e) => setSortBy(e.target.value)}
-                      aria-label="Sort products"
-                    >
-                      <option value="featured">Featured</option>
-                      <option value="price-asc">Price: Low to High</option>
-                      <option value="price-desc">Price: High to Low</option>
-                      <option value="rating">Top Rated Sellers</option>
-                      <option value="reviews">Most Seller Reviews</option>
-                    </select>
-                    <span className="sort-chevron">▾</span>
-                  </div>
+                  <SortMenu
+                    value={sortBy}
+                    onChange={setSortBy}
+                    options={[
+                      { value: 'featured', label: 'Featured' },
+                      { value: 'price-asc', label: 'Price: Low to High' },
+                      { value: 'price-desc', label: 'Price: High to Low' },
+                      { value: 'rating', label: 'Top Rated Sellers' },
+                      { value: 'reviews', label: 'Most Seller Reviews' }
+                    ]}
+                  />
                 </div>
               </div>
             </div>
@@ -5255,8 +6712,9 @@ export default function App() {
                     </button>
                   </div>
                 ) : (
+                  <>
                   <div className="products-grid">
-                    {shown.map((product) => {
+                    {visibleProducts.map((product) => {
                       const isFav = hasFav(favorites, product.id);
                       const seller = getProductSeller(product);
                       const canRemoveListing = isListingOwner(
@@ -5277,26 +6735,28 @@ export default function App() {
                               )}
                             </div>
 
-                            <button
-                              type="button"
-                              className={`heart-btn ${isFav ? 'active' : ''}`}
-                              aria-pressed={isFav}
-                              aria-label={
-                                isFav
-                                  ? `Remove ${product.name} from saved`
-                                  : `Save ${product.name}`
-                              }
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleFavorite(product.id);
-                              }}
-                            >
-                              {isFav ? (
-                                <Heart solid color="#e11d48" size={18} />
-                              ) : (
-                                <Heart color="#18181b" size={18} />
-                              )}
-                            </button>
+                            {!isOwnListing(product) && (
+                              <button
+                                type="button"
+                                className={`heart-btn ${isFav ? 'active' : ''}`}
+                                aria-pressed={isFav}
+                                aria-label={
+                                  isFav
+                                    ? `Remove ${product.name} from saved`
+                                    : `Save ${product.name}`
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleFavorite(product.id);
+                                }}
+                              >
+                                {isFav ? (
+                                  <Heart solid color="#e11d48" size={18} />
+                                ) : (
+                                  <Heart color="#18181b" size={18} />
+                                )}
+                              </button>
+                            )}
 
                             <img
                               src={product.image}
@@ -5332,17 +6792,16 @@ export default function App() {
                               className="card-seller-strip"
                               onClick={() => openQuickView(product)}
                             >
-                              {seller.avatar ? (
-                                <img
-                                  src={seller.avatar}
-                                  alt={seller.name}
-                                  className="seller-mini-avatar"
-                                />
-                              ) : (
-                                <span className="seller-mini-initials">
-                                  {getInitials(seller.name)}
-                                </span>
-                              )}
+                              <ProfileImage
+                                src={seller.avatar}
+                                alt={seller.name}
+                                className="seller-mini-avatar"
+                                fallback={
+                                  <span className="seller-mini-initials">
+                                    {getInitials(seller.name)}
+                                  </span>
+                                }
+                              />
                               <div className="seller-mini-info">
                                 <button
                                   type="button"
@@ -5440,22 +6899,38 @@ export default function App() {
                                   ? 'All in your bag'
                                   : '+ Add to Bag'}
                               </button>
-                              <button
-                                type="button"
-                                className="add-btn buy-now-btn"
-                                disabled={
-                                  isOwnListing(product) || stockOf(product) <= 0
-                                }
-                                onClick={() => setCheckoutProduct(product)}
-                              >
-                                Buy Now
-                              </button>
+                              {/* No Buy Now on your own listing, or when it is sold out */}
+                              {!isOwnListing(product) && stockOf(product) > 0 && (
+                                <button
+                                  type="button"
+                                  className="add-btn buy-now-btn"
+                                  onClick={() => setCheckoutProduct(product)}
+                                >
+                                  Buy Now
+                                </button>
+                              )}
                             </div>
                           </div>
                         </article>
                       );
                     })}
                   </div>
+
+                  {hiddenCount > 0 && (
+                    <div className="catalog-more">
+                      <p className="catalog-more-count" aria-live="polite">
+                        Showing {visibleProducts.length} of {shown.length}
+                      </p>
+                      <button
+                        type="button"
+                        className="catalog-more-btn"
+                        onClick={() => setVisibleCount((n) => n + PRODUCTS_PAGE_SIZE)}
+                      >
+                        View more
+                      </button>
+                    </div>
+                  )}
+                  </>
                 )}
               </div>
             </div>
@@ -5465,11 +6940,12 @@ export default function App() {
         <section className="reviews-section">
           <div className="ryst-container reviews-layout">
             <div>
-              <h2 className="ryst-eyebrow-heading">SELLER REVIEWS</h2>
+              <h2 className="ryst-eyebrow-heading">REVIEWS &amp; FEEDBACK</h2>
               <p className="reviews-sub">
                 Verified buyers review the seller, not the shoe: how they
                 communicate, how honest they are and how smooth the meetup or
-                delivery goes.
+                delivery goes. Members also share feedback about the website
+                below.
               </p>
             </div>
 
@@ -5481,8 +6957,7 @@ export default function App() {
                 onClick={() =>
                   setReviewOffset(
                     (prev) =>
-                      (prev - 1 + CUSTOMER_REVIEWS.length) %
-                      CUSTOMER_REVIEWS.length
+                      (prev - 1 + allReviews.length) % allReviews.length
                   )
                 }
               >
@@ -5510,7 +6985,7 @@ export default function App() {
                 aria-label="Next review"
                 onClick={() =>
                   setReviewOffset(
-                    (prev) => (prev + 1) % CUSTOMER_REVIEWS.length
+                    (prev) => (prev + 1) % allReviews.length
                   )
                 }
               >
@@ -5523,115 +6998,233 @@ export default function App() {
         <footer id="footer-contact" className="ryst-footer">
           <div className="ryst-container">
             <div className="ryst-footer-grid">
-              <div>
-                <div className="ryst-footer-logo">
-                  SoleSyndicate<span>.</span>
-                </div>
-                <p className="ryst-footer-tagline">
-                  Curated sneakers across all major brands engineered for
-                  everyday comfort, performance, and community peer-to-peer
-                  drops.
-                </p>
-
-                <div className="ryst-footer-links">
-                  <div>
-                    <h4>COLLECTIONS</h4>
-                    {COLLECTION_NAMES.map((name) => (
-                      <button
-                        key={name}
-                        type="button"
-                        onClick={() => scrollToSection('catalog-storefront', name)}
-                      >
-                        {name}
-                      </button>
-                    ))}
+              <div className="ryst-footer-top">
+                <div>
+                  <div className="ryst-footer-logo">
+                    SoleSyndicate<span>.</span>
                   </div>
+                  <p className="ryst-footer-tagline">
+                    Curated sneakers across all major brands engineered for
+                    everyday comfort, performance, and community peer-to-peer
+                    drops.
+                  </p>
+                </div>
 
-                  <div>
-                    <h4>COMMUNITY</h4>
-                    <button type="button" onClick={openSellPortal}>
-                      + Sell Your Sneakers
-                    </button>
-                    <button type="button" onClick={openMessagesInbox}>
-                      <Message2
-                        color="#ffffff"
-                        size={14}
-                        style={{ verticalAlign: '-2px', marginRight: 6 }}
-                      />
-                      Seller Messages
-                    </button>
+                <div className="footer-feedback-cta">
+                  <p>Tell us what you think of SoleSyndicate.</p>
+                  <button
+                    type="button"
+                    className="feedback-open-btn"
+                    onClick={() => setShowFeedbackModal(true)}
+                  >
+                    Give feedback
+                    <svg
+                      width="18"
+                      height="18"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M5 12h14" />
+                      <path d="M13 6l6 6-6 6" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+            <div className="ryst-footer-links">
+              <div className="footer-col footer-col-collections">
+                <h4>COLLECTIONS</h4>
+                <div className="footer-pills footer-links-plain footer-links-grid">
+                  {COLLECTION_NAMES.map((name) => (
                     <button
+                      key={name}
                       type="button"
-                      onClick={() =>
-                        currentUser
-                          ? setShowAccountHub(true)
-                          : setAuthModalMode('login')
-                      }
+                      className="footer-pill"
+                      onClick={() => scrollToSection('catalog-storefront', name)}
                     >
-                      {currentUser ? '👤 My Gmail Account' : '🔐 Sign In / Register'}
+                      {name}
                     </button>
-                  </div>
+                  ))}
                 </div>
               </div>
 
-              <div className="ryst-newsletter-card">
-                <h3>
-                  Get 20% off your first verified pair &amp; early drop alerts.
-                </h3>
-
-                {newsletterSubmitted ? (
-                  <div className="newsletter-success">
-                    You&apos;re in! Use code <strong>STRIDE20</strong> at
-                    checkout for 20% off your order.
-                  </div>
-                ) : (
-                  <form onSubmit={handleNewsletterSubmit}>
-                    <label
-                      htmlFor="footer-email"
-                      className="newsletter-label"
-                    >
-                      EMAIL ADDRESS
-                    </label>
-                    <div className="newsletter-input-row">
-                      <input
-                        id="footer-email"
-                        type="email"
-                        required
-                        value={newsletterEmail}
-                        onChange={(e) => setNewsletterEmail(e.target.value)}
-                        placeholder="you@gmail.com"
-                      />
-                      <button type="submit">JOIN</button>
-                    </div>
-
-                    <label className="newsletter-checkbox">
-                      <input
-                        type="checkbox"
-                        checked={newsletterConsent}
-                        onChange={(e) =>
-                          setNewsletterConsent(e.target.checked)
-                        }
-                      />
-                      <span>Send me restock &amp; limited release alerts</span>
-                    </label>
-                  </form>
-                )}
+              <div className="footer-col">
+                <h4>COMMUNITY</h4>
+                <div className="footer-pills footer-links-plain">
+                  <button type="button" className="footer-pill" onClick={openSellPortal}>
+                    <Plus color="#ffffff" size={16} />
+                    Sell Your Sneakers
+                  </button>
+                  <button type="button" className="footer-pill" onClick={openMessagesInbox}>
+                    <Message2 solid color="#ffffff" size={16} />
+                    Seller Messages
+                  </button>
+                  <button
+                    type="button"
+                    className="footer-pill"
+                    onClick={() =>
+                      currentUser
+                        ? setShowAccountHub(true)
+                        : setAuthModalMode('login')
+                    }
+                  >
+                    <CircleUser color="#ffffff" size={16} />
+                    {currentUser ? 'My Gmail Account' : 'Sign In / Register'}
+                  </button>
+                </div>
               </div>
+
+              <div className="footer-col">
+                <h4>CONTACT US</h4>
+                <div className="footer-pills footer-links-plain">
+                  <a
+                    className="footer-pill"
+                    href="mailto:solesyndicateadmin@gmail.com"
+                  >
+                    <Mail color="#ffffff" size={16} />
+                    solesyndicateadmin@gmail.com
+                  </a>
+                </div>
+              </div>
+            </div>
             </div>
 
             <div className="ryst-footer-bottom">
               <span>© {new Date().getFullYear()} SoleSyndicate Storefront</span>
-              <span>Authentic Multi-Brand Sneaker Marketplace</span>
+              <span>Authentic Multi-Brand Marketplace</span>
             </div>
           </div>
         </footer>
       </div>
 
+      {/* WEBSITE FEEDBACK POP-UP */}
+      {showFeedbackModal && (
+        <div
+          className="feedback-modal-backdrop"
+          {...backdropClose(closeFeedbackModal)}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="feedback-modal-title"
+        >
+      <div
+        className="ryst-newsletter-card feedback-card feedback-modal"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <button
+          type="button"
+          className="feedback-modal-close"
+          aria-label="Close feedback"
+          onClick={closeFeedbackModal}
+        >
+          ✕
+        </button>
+        <h3 id="feedback-modal-title">Tell us what you think of SoleSyndicate.</h3>
+
+        {feedbackSent ? (
+          <div className="newsletter-success">
+            Thank you! Your feedback is now in the reviews above.
+            <button
+              type="button"
+              className="feedback-link"
+              onClick={() => setFeedbackSent(false)}
+            >
+              Write another
+            </button>
+          </div>
+        ) : !currentUser ? (
+          <div>
+            <p className="feedback-note">
+              Sign in to share your feedback. It shows up in the
+              reviews on this page.
+            </p>
+            <button
+              type="button"
+              className="feedback-submit"
+              onClick={() => {
+                      closeFeedbackModal();
+                      setAuthModalMode('login');
+                    }}
+            >
+              SIGN IN
+            </button>
+          </div>
+        ) : (
+          <form onSubmit={handleFeedbackSubmit}>
+            <span className="newsletter-label">YOUR RATING</span>
+            <div
+              className="feedback-stars"
+              role="radiogroup"
+              aria-label="Rating"
+            >
+              {[1, 2, 3, 4, 5].map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  role="radio"
+                  aria-checked={feedbackRating === n}
+                  aria-label={`${n} star${n > 1 ? 's' : ''}`}
+                  className={n <= feedbackRating ? 'on' : ''}
+                  onClick={() => setFeedbackRating(n)}
+                >
+                  ★
+                </button>
+              ))}
+            </div>
+
+            <label
+              htmlFor="footer-feedback"
+              className="newsletter-label"
+            >
+              YOUR FEEDBACK
+            </label>
+            <textarea
+              id="footer-feedback"
+              className="feedback-text"
+              rows={4}
+                      autoFocus
+              maxLength={280}
+              required
+              value={feedbackText}
+              onChange={(e) => {
+                setFeedbackText(e.target.value);
+                if (feedbackError) setFeedbackError('');
+              }}
+              placeholder="What do you like? What should we improve?"
+            />
+            <div className="feedback-foot">
+              <span>
+                {feedbackText.length}/280 · posting as{' '}
+                {currentUser.name || currentUser.email.split('@')[0]}
+              </span>
+              <button
+                type="submit"
+                className="feedback-submit"
+                disabled={feedbackBusy}
+              >
+                {feedbackBusy ? 'SENDING…' : 'SEND'}
+              </button>
+            </div>
+            {feedbackError && (
+              <div className="feedback-error" role="alert">
+                {feedbackError}
+              </div>
+            )}
+          </form>
+        )}
+      </div>
+        </div>
+      )}
+
       {/* REAL USER-TO-USER CHAT DRAWER */}
       {isChatDrawerOpen && currentUser && (
         <div
           className="bag-backdrop"
-          onClick={() => setIsChatDrawerOpen(false)}
+          {...backdropClose(() => setIsChatDrawerOpen(false))}
           role="dialog"
           aria-modal="true"
           aria-label="Direct user-to-user messages"
@@ -5640,20 +7233,161 @@ export default function App() {
             className="chat-drawer"
             onClick={(e) => e.stopPropagation()}
           >
+            {chatView === 'list' ? (
+              <>
+                <div className="chat-header">
+                  <div className="chat-seller-identity">
+                    <div>
+                      <h3 className="chat-list-title">Chat</h3>
+                      <div className="chat-seller-sub">
+                        {activeThreadsList.length}{' '}
+                        {activeThreadsList.length === 1 ? 'conversation' : 'conversations'}
+                        {totalUnreadChats > 0 && ` • ${totalUnreadChats} unread`}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="chat-header-actions">
+                    <button
+                      type="button"
+                      className="bag-close-btn"
+                      aria-label="Close chat"
+                      onClick={() => setIsChatDrawerOpen(false)}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+
+                {activeThreadsList.length === 0 ? (
+                  <div className="chat-messages-scroll">
+                    <div className="bag-empty" style={{ padding: '40px 20px' }}>
+                      <div className="bag-empty-icon">
+                        <Message2 color="#111111" size={40} />
+                      </div>
+                      <h3>No Conversations Yet</h3>
+                      <p>
+                        Click &quot;Chat&quot; on any sneaker listing to message the
+                        seller directly.
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="chat-list-body">
+                    <div className="chat-filter-pills" role="tablist">
+                      {[
+                        ['all', 'All'],
+                        ['unread', 'Unread']
+                      ].map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          role="tab"
+                          aria-selected={chatFilter === id}
+                          className={chatFilter === id ? 'active' : ''}
+                          onClick={() => setChatFilter(id)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="chat-conv-list">
+                      {chatListThreads.length === 0 ? (
+                        <div className="chat-list-empty">No conversations here yet.</div>
+                      ) : (
+                        chatListThreads.map((t) => {
+                          const last = threadLastMessage(t);
+                          const unread = threadUnreadCount(t);
+                          const name = threadOtherName(t);
+                          const hasBuyerOrder = threadHasBuyerOrder(t, myEmailLower);
+                          return (
+                            <div
+                              key={t.threadKey}
+                              className={`chat-conv-row ${unread > 0 ? 'unread' : ''}`}
+                            >
+                              <button
+                                type="button"
+                                className="chat-conv-main"
+                                onClick={() => openChatThread(t.threadKey)}
+                              >
+                                <span className="chat-avatar">
+                                  {getInitials(name)}
+                                  <i className="chat-avatar-dot" />
+                                </span>
+                                <span className="chat-conv-text">
+                                  <span className="chat-conv-top">
+                                    <strong>{name}</strong>
+                                    <small>{last?.time || ''}</small>
+                                  </span>
+                                  <span className="chat-conv-product">• {t.listingName}</span>
+                                  <span className="chat-conv-preview">
+                                    {last ? (
+                                      <EmojiText
+                                        text={`${last.senderEmail === myEmailLower ? 'You: ' : ''}${last.text}`}
+                                      />
+                                    ) : (
+                                      'No messages yet'
+                                    )}
+                                  </span>
+                                </span>
+                              </button>
+                              <div className="chat-conv-side">
+                                {hasBuyerOrder && (
+                                  <img
+                                    src={shoppingBagIcon}
+                                    alt="Someone bought this pair"
+                                    title="Someone bought this pair"
+                                    className="chat-conv-order-icon"
+                                    draggable="false"
+                                  />
+                                )}
+                                <div className="chat-conv-side-stack">
+                                  {unread > 0 && (
+                                    <span className="chat-unread-badge">
+                                      {unread > 9 ? '9+' : unread}
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="chat-thread-remove"
+                                    aria-label={`Remove chat with ${name}`}
+                                    title={`Remove chat with ${name}`}
+                                    onClick={() => deleteChatThread(t.threadKey)}
+                                  >
+                                    ✕
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
             <div className="chat-header">
               <div className="chat-seller-identity">
-                <img
-                  src={chatIllustration}
-                  alt=""
-                  className="chat-seller-illustration"
-                  width="48"
-                  height="48"
-                />
+                {activeThreadsList.length > 0 && (
+                  <button
+                    type="button"
+                    className="chat-back-btn"
+                    aria-label="Back to all chats"
+                    onClick={() => setChatView('list')}
+                  >
+                    ‹
+                  </button>
+                )}
+                <span className="chat-avatar chat-avatar-lg">
+                  {getInitials(chatCounterpartName)}
+                  <i className="chat-avatar-dot" />
+                </span>
 
                 <div>
                   <div className="chat-seller-name-row">
                     <h3>{chatCounterpartName}</h3>
-                    <span className="chat-online-dot" title="Live sync active" />
                   </div>
                   <div className="chat-seller-sub">
                     {chatCounterpartRoleLabel} • Live Direct Chat
@@ -5673,51 +7407,15 @@ export default function App() {
               </div>
             </div>
 
-            {activeThreadsList.length > 0 && (
-              <div className="chat-threads-bar">
-                {activeThreadsList.map((thread) => {
-                  const active = thread.threadKey === activeThreadKey;
-                  const counterpart =
-                    thread.sellerEmail === myEmailLower
-                      ? `${thread.buyerName} (Buyer)`
-                      : `${thread.sellerName} (Seller)`;
-                  return (
-                    <div
-                      key={thread.threadKey}
-                      className={`chat-thread-pill ${active ? 'active' : ''}`}
-                    >
-                      <button
-                        type="button"
-                        className="chat-thread-select"
-                        onClick={() => {
-                          setWaitingSellerProduct(null);
-                          setActiveThreadKey(thread.threadKey);
-                        }}
-                      >
-                        <span>{counterpart}</span>
-                        <small>• {thread.listingName}</small>
-                      </button>
-                      <button
-                        type="button"
-                        className="chat-thread-remove"
-                        aria-label={`Remove chat with ${counterpart}`}
-                        title={`Remove chat with ${counterpart}`}
-                        onClick={() => deleteChatThread(thread.threadKey)}
-                      >
-                        ✕
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
             {activeThreadProductObj && (
               <div className="chat-product-bar">
                 <img
                   src={activeThreadProductObj.image}
-                  alt={activeThreadProductObj.name}
+                  alt=""
                   className="chat-product-thumb"
+                  onError={(e) => {
+                    e.currentTarget.style.visibility = 'hidden';
+                  }}
                 />
                 <div className="chat-product-info">
                   <div className="chat-product-title">
@@ -5785,34 +7483,204 @@ export default function App() {
                   </p>
                 </div>
               ) : (
-                activeThread.messages.map((msg) => {
+                (() => {
+                  const { decisions, hidden } = resolveOrderDecisions(
+                    activeThread.messages
+                  );
+                  return activeThread.messages.map((msg, msgIndex) => {
+                  // Answers already shown inside their purchase card.
+                  if (hidden.has(msgIndex)) return null;
                   const isMine = msg.senderEmail === myEmailLower;
-                  return (
-                    <div
-                      key={msg.id}
-                      className={`chat-bubble-row ${
-                        isMine ? 'buyer' : 'seller'
-                      }`}
-                    >
-                      <div className="chat-bubble">
-                        {!isMine && (
-                          <div
-                            style={{
-                              fontSize: 11,
-                              fontWeight: 700,
-                              marginBottom: 3,
-                              opacity: 0.75
-                            }}
-                          >
-                            {msg.senderName}
+                  const rowSide = isMine ? 'buyer' : 'seller';
+                  const isPurchase = isPurchaseMessage(msg.text);
+                  const purchaseOrderNo = isPurchase
+                    ? extractOrderNumber(msg.text)
+                    : '';
+                  const orderDecision = isPurchase
+                    ? decisions[msgIndex] || null
+                    : null;
+                  const isCancelled = orderDecision?.type === 'cancelled';
+                  // A cancel from the seller is a decline.
+                  const declinedBySeller =
+                    isCancelled &&
+                    String(orderDecision.byEmail || '').trim().toLowerCase() ===
+                      String(activeThread.sellerEmail || '').trim().toLowerCase();
+                  const sysKind = isPurchase ? '' : getSystemMessageKind(msg.text);
+                  const sysNo = extractOrderNumber(msg.text);
+                  const orderRef = sysNo ? ` ${sysNo}` : '';
+                  const sysBy =
+                    String(msg.text || '').match(/ by (.+?)\.\s*Order/)?.[1] ||
+                    msg.senderName;
+
+                  // Cancelled or declined: dark note + red card.
+                  if (isCancelled) {
+                    const who = orderDecision.by;
+                    const when = orderDecision.time || msg.time;
+                    return (
+                      <Fragment key={msg.id}>
+                        <div className={`chat-bubble-row ${rowSide}`}>
+                          <div className="chat-bubble chat-pill">
+                            <div className="chat-pill-line">
+                              <ChatGlyph name="x-circle" />
+                              <span>
+                                {declinedBySeller ? 'Order declined' : 'Order cancelled'} by {who}.
+                              </span>
+                            </div>
+                            <span className="chat-time">{when}</span>
+                          </div>
+                        </div>
+                        <ChatOrderCard tone="red" icon="x" title="Order Canceled" time={when}>
+                          <div className="chat-card-text">
+                            Your order{purchaseOrderNo ? ` ${purchaseOrderNo}` : ''} has been
+                            canceled by {who}.
+                          </div>
+                        </ChatOrderCard>
+                      </Fragment>
+                    );
+                  }
+
+                  // The purchase itself: yellow card, with the seller's Accept / Decline.
+                  if (isPurchase) {
+                    const detail = String(msg.text || '')
+                      .replace(/^[^A-Za-z]+/, '')
+                      .replace(/\s*Order SS-[A-Z0-9-]+\.?\s*$/, '');
+                    return (
+                      <ChatOrderCard
+                        key={msg.id}
+                        tone="yellow"
+                        icon="bag"
+                        title="Order Purchased"
+                        time={orderDecision?.time || msg.time}
+                      >
+                        <div className="chat-card-text">Thank you for your purchase!</div>
+                        <div className="chat-card-detail">{detail}</div>
+                        {purchaseOrderNo && (
+                          <div className="chat-card-order">Order {purchaseOrderNo}</div>
+                        )}
+                        {orderDecision && (
+                          <div className={`chat-order-status ${orderDecision.type}`}>
+                            ✓ Order accepted
                           </div>
                         )}
-                        <p>{msg.text}</p>
+                        {!orderDecision && !isCurrentUserSellerInThread && (
+                          <div className="chat-order-status pending">
+                            ⏳ Waiting for {activeThread.sellerName || 'the seller'} to accept
+                            or decline this order
+                          </div>
+                        )}
+                        {!orderDecision && isCurrentUserSellerInThread && (
+                          <div className="chat-order-actions">
+                            <button
+                              type="button"
+                              className="chat-order-btn accept"
+                              disabled={isSendingMessage}
+                              onClick={() => respondToOrder('accept', purchaseOrderNo)}
+                            >
+                              Accept
+                            </button>
+                            <button
+                              type="button"
+                              className="chat-order-btn cancel"
+                              disabled={isSendingMessage}
+                              onClick={() => respondToOrder('cancel', purchaseOrderNo)}
+                            >
+                              Decline
+                            </button>
+                          </div>
+                        )}
+                      </ChatOrderCard>
+                    );
+                  }
+
+                  // Delivered / not delivered: a normal bubble + a green or red card.
+                  if (sysKind === 'delivered' || sysKind === 'notdelivered') {
+                    const ok = sysKind === 'delivered';
+                    return (
+                      <Fragment key={msg.id}>
+                        <div className={`chat-bubble-row ${rowSide}`}>
+                          {!isMine && (
+                            <span className="chat-avatar chat-avatar-sm">
+                              {getInitials(msg.senderName)}
+                            </span>
+                          )}
+                          <div className="chat-bubble">
+                            {!isMine && <div className="chat-bubble-name">{msg.senderName}</div>}
+                            <div className="chat-bubble-with-thumb">
+                              {activeThread.listingImage && (
+                                <img
+                                  className="chat-bubble-thumb"
+                                  src={activeThread.listingImage}
+                                  alt=""
+                                  onError={(e) => {
+                                    e.currentTarget.style.display = 'none';
+                                  }}
+                                />
+                              )}
+                              <p>
+                                Order <strong>{ok ? 'delivered' : 'not delivered'}</strong> by{' '}
+                                {sysBy}.
+                                {sysNo && (
+                                  <>
+                                    <br />
+                                    Order {sysNo}.
+                                  </>
+                                )}
+                              </p>
+                            </div>
+                            <span className="chat-time">{msg.time}</span>
+                          </div>
+                        </div>
+                        <ChatOrderCard
+                          tone={ok ? 'green' : 'red'}
+                          icon={ok ? 'check' : 'x'}
+                          title={ok ? 'Order Delivered' : 'Order Not Delivered'}
+                          time={msg.time}
+                        >
+                          <div className="chat-card-text">
+                            Your order{orderRef}{' '}
+                            {ok
+                              ? 'has been marked as delivered.'
+                              : 'was marked as not delivered.'}
+                          </div>
+                        </ChatOrderCard>
+                      </Fragment>
+                    );
+                  }
+
+                  // Received / not received: dark note with an icon.
+                  if (sysKind === 'received' || sysKind === 'notreceived') {
+                    return (
+                      <div key={msg.id} className={`chat-bubble-row ${rowSide}`}>
+                        <div className="chat-bubble chat-pill">
+                          <div className="chat-pill-line">
+                            <ChatGlyph name={sysKind === 'received' ? 'box' : 'warn'} />
+                            <span>{String(msg.text || '').replace(/^[^A-Za-z]+/, '')}</span>
+                          </div>
+                          <span className="chat-time">{msg.time}</span>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  // Everyday message.
+                  return (
+                    <div key={msg.id} className={`chat-bubble-row ${rowSide}`}>
+                      {!isMine && (
+                        <span className="chat-avatar chat-avatar-sm">
+                          {getInitials(msg.senderName)}
+                        </span>
+                      )}
+                      <div className="chat-bubble">
+                        {!isMine && <div className="chat-bubble-name">{msg.senderName}</div>}
+                        <p>
+                          <EmojiText text={msg.text} />
+                        </p>
                         <span className="chat-time">{msg.time}</span>
                       </div>
                     </div>
                   );
-                })
+                  });
+                })()
               )}
               <div ref={chatMessagesEndRef} />
             </div>
@@ -5939,11 +7807,31 @@ export default function App() {
                 />
                 <button
                   type="submit"
+                  className="chat-send-btn"
+                  aria-label="Send message"
                   disabled={!chatInput.trim() || isSendingMessage}
                 >
-                  {isSendingMessage ? '...' : 'Send'}
+                  {isSendingMessage ? (
+                    '...'
+                  ) : (
+                    <svg
+                      width="20"
+                      height="20"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M21 3L10 14M21 3l-6.5 18-3.5-7.5L3.5 10 21 3z" />
+                    </svg>
+                  )}
                 </button>
               </form>
+            )}
+              </>
             )}
           </aside>
         </div>
@@ -5953,7 +7841,17 @@ export default function App() {
       {showSellModal && currentUser && (
         <div
           className="qv-backdrop"
-          onClick={() => closeSellModal()}
+          onMouseDown={(e) => {
+            sellBackdropPressRef.current = e.target === e.currentTarget;
+          }}
+          onClick={(e) => {
+            // Dragging or selecting text and letting go outside the form must not close it.
+            const startedOnBackdrop = sellBackdropPressRef.current;
+            sellBackdropPressRef.current = false;
+            if (e.target === e.currentTarget && startedOnBackdrop) {
+              closeSellModal();
+            }
+          }}
           role="dialog"
           aria-modal="true"
           aria-labelledby="sell-modal-title"
@@ -5971,7 +7869,7 @@ export default function App() {
             <div className="sell-modal-header">
               <span className="sell-modal-eyebrow">SOLESYNDICATE SELLER</span>
               <h2 id="sell-modal-title">
-                {editingListing ? 'Edit Your Listing' : "List Your Shoe's"}
+                {editingListing ? 'Edit Your Listing' : 'List Your Shoes'}
               </h2>
             </div>
 
@@ -6200,7 +8098,8 @@ export default function App() {
                           : ''
                       }`}
                     >
-                      📷 Upload Shoe Photo
+                      <img src={cameraIcon} alt="" width="16" height="16" />
+                      Upload Shoe Photo
                       <input
                         type="file"
                         accept="image/*"
@@ -6217,21 +8116,7 @@ export default function App() {
                     </span>
                   </div>
 
-                  {isScanningPhoto && (
-                    <div
-                      style={{
-                        marginTop: '10px',
-                        padding: '10px 12px',
-                        borderRadius: '10px',
-                        background: '#eff6ff',
-                        color: '#1d4ed8',
-                        fontSize: '12px',
-                        fontWeight: 700,
-                      }}
-                    >
-                      🔍 Scanning, please wait up to 30 seconds…
-                    </div>
-                  )}
+                  <ScanProgressBar active={isScanningPhoto} />
 
                   {!isScanningPhoto && photoAiScan && (
                     <div
@@ -6364,7 +8249,7 @@ export default function App() {
       {quickViewProduct && (
         <div
           className="qv-backdrop"
-          onClick={closeQuickView}
+          {...backdropClose(closeQuickView)}
           role="dialog"
           aria-modal="true"
         >
@@ -6501,17 +8386,16 @@ export default function App() {
                 );
                 return (
                   <div className="qv-seller-card">
-                    {qvSeller.avatar ? (
-                      <img
-                        src={qvSeller.avatar}
-                        alt={qvSeller.name}
-                        className="qv-seller-avatar"
-                      />
-                    ) : (
-                      <div className="qv-seller-initials">
-                        {getInitials(qvSeller.name)}
-                      </div>
-                    )}
+                    <ProfileImage
+                      src={qvSeller.avatar}
+                      alt={qvSeller.name}
+                      className="qv-seller-avatar"
+                      fallback={
+                        <div className="qv-seller-initials">
+                          {getInitials(qvSeller.name)}
+                        </div>
+                      }
+                    />
 
                     <div className="qv-seller-details">
                       <div className="qv-seller-top">
@@ -6522,15 +8406,7 @@ export default function App() {
                         >
                           <strong>{qvSeller.name}</strong>
                         </button>
-                        {qvPhotoAuth ? (
-                          <span
-                            className={`qv-verified-seller-pill ${
-                              qvPhotoAuth.verified ? 'is-real' : 'is-ai'
-                            }`}
-                          >
-                            {qvPhotoAuth.label}
-                          </span>
-                        ) : (
+                        {qvPhotoAuth ? null : (
                           <span className="qv-verified-seller-pill">
                             VERIFIED SELLER
                           </span>
@@ -6626,7 +8502,11 @@ export default function App() {
                   <div className="qv-section-label">KEY SPECIFICATIONS</div>
                   <ul>
                     {quickViewProduct.specs
-                      .filter((spec) => !PHOTO_AUTH_LINE.test(spec))
+                      .filter(
+                        (spec) =>
+                          !PHOTO_AUTH_LINE.test(spec) &&
+                          !HIDDEN_SPEC_LINE.test(spec)
+                      )
                       .map((spec, idx) => (
                       <li key={idx}>
                         <span className="check-icon">✓</span>
@@ -6741,20 +8621,22 @@ export default function App() {
                     : `Add to Bag — ${formatPeso(quickViewProduct.price * modalQty)}`}
                 </button>
 
-                <button
-                  type="button"
-                  className={`qv-heart-btn ${
-                    hasFav(favorites, quickViewProduct.id) ? 'active' : ''
-                  }`}
-                  aria-label="Save item"
-                  onClick={() => toggleFavorite(quickViewProduct.id)}
-                >
-                  {hasFav(favorites, quickViewProduct.id) ? (
-                    <Heart solid color="#e11d48" size={20} />
-                  ) : (
-                    <Heart color="#18181b" size={20} />
-                  )}
-                </button>
+                {!isOwnListing(quickViewProduct) && (
+                  <button
+                    type="button"
+                    className={`qv-heart-btn ${
+                      hasFav(favorites, quickViewProduct.id) ? 'active' : ''
+                    }`}
+                    aria-label="Save item"
+                    onClick={() => toggleFavorite(quickViewProduct.id)}
+                  >
+                    {hasFav(favorites, quickViewProduct.id) ? (
+                      <Heart solid color="#e11d48" size={20} />
+                    ) : (
+                      <Heart color="#18181b" size={20} />
+                    )}
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -6765,7 +8647,7 @@ export default function App() {
       {showSustainabilityModal && (
         <div
           className="qv-backdrop"
-          onClick={() => setShowSustainabilityModal(false)}
+          {...backdropClose(() => setShowSustainabilityModal(false))}
           role="dialog"
           aria-modal="true"
         >
@@ -6810,7 +8692,7 @@ export default function App() {
       {showCart && (
         <div
           className="bag-backdrop"
-          onClick={() => setShowCart(false)}
+          {...backdropClose(() => setShowCart(false))}
           role="dialog"
           aria-modal="true"
         >
@@ -6856,7 +8738,9 @@ export default function App() {
             <div className="bag-items-scroll">
               {cart.length === 0 ? (
                 <div className="bag-empty">
-                  <div className="bag-empty-icon">👟</div>
+                  <div className="bag-empty-icon">
+                    <img src={runningShoesIcon} alt="" />
+                  </div>
                   <h3>Your bag is empty</h3>
                   <p>
                     Explore verified sneakers across all brands to add your
@@ -6997,7 +8881,7 @@ export default function App() {
                 <button
                   type="button"
                   className="bag-checkout-btn"
-                  onClick={async () => {
+                  onClick={() => {
                     // Own listings can't be bought (e.g. added before signing in).
                     const ownItems = cart.filter((item) => isOwnListing(item));
                     if (ownItems.length > 0) {
@@ -7008,44 +8892,14 @@ export default function App() {
                       setTimeout(() => setListingToast(''), 5000);
                       return;
                     }
-                    try {
-                      await commitStockForOrder(cart);
-                    } catch (err) {
-                      setListingToast(err.message || 'Could not place the order.');
-                      setTimeout(() => setListingToast(''), 5000);
+                    if (!currentUser) {
+                      setShowCart(false);
+                      setAuthModalMode('login');
                       return;
                     }
-                    if (currentUser) {
-                      const newOrder = {
-                        id: Math.floor(100000 + Math.random() * 900000),
-                        userEmail: currentUser.email,
-                        date: new Date().toLocaleDateString('en-US', {
-                          month: 'short',
-                          day: 'numeric',
-                          year: 'numeric'
-                        }),
-                        total: formatMoney(grandTotal),
-                        items: cart
-                      };
-                      setOrders((prev) => [newOrder, ...prev]);
-                      // Tell each seller in their chat: "<name> purchased <shoe>".
-                      postPurchaseMessages(cart, currentUser);
-                    }
-
-                    alert(
-                      `Order confirmed! Total: ₱${formatMoney(grandTotal)}.${
-                        currentUser ? ` Receipt sent to ${currentUser.email}.` : ''
-                      } Thank you for shopping at SoleSyndicate.`
-                    );
-                    if (currentUser) {
-                      // Optional: let the buyer review their seller(s).
-                      setPurchaseReviewTargets(
-                        getPurchaseReviewTargets(cart, currentUser)
-                      );
-                    }
-                    setCart([]);
-                    setAppliedPromo('');
+                    // Go to the checkout sheet with everything in the bag.
                     setShowCart(false);
+                    setCartCheckoutItems(cart);
                   }}
                 >
                   <span>Proceed to Checkout</span>
@@ -7115,14 +8969,26 @@ export default function App() {
           userListings={userListings.filter((item) =>
             isListingOwner(item, currentUser)
           )}
+          initialTab={accountHubTab}
           orders={orders}
+          ordersPanel={
+            <OrdersHubModal
+              embedded
+              views={accountOrderViews(currentUser.role)}
+              userId={currentUser.id || ''}
+              orderDecisions={buildOrderDecisions(chatThreads)}
+              chatOrders={buildSellerChatOrders(chatThreads, currentUser.email)}
+              onChatOrderDelivery={postOrderDelivery}
+              deliveryStates={buildOrderDeliveryStates(chatThreads)}
+              deliveryTimes={buildOrderDeliveryTimes(chatThreads)}
+              onOrderReceipt={postOrderReceipt}
+              onOrderCancelled={returnStockForCancelledOrder}
+              onClose={() => setShowAccountHub(false)}
+            />
+          }
           favoritesCount={favorites.length}
           sellerReviewsMap={sellerReviewsMap}
-          onRateOrder={(order) =>
-            setPurchaseReviewTargets(
-              getPurchaseReviewTargets(order.items, currentUser)
-            )
-          }
+          allBuyerReviews={allBuyerReviews}
           onClose={() => setShowAccountHub(false)}
           onUpdateProfile={handleUpdateUserProfile}
           onDeleteListing={handleDeleteUserListing}
@@ -7141,13 +9007,110 @@ export default function App() {
         />
       )}
 
-      {checkoutProduct && (
+      {(checkoutProduct || cartCheckoutItems) && (
         <CheckoutSheet
-          product={checkoutProduct}
-          onClose={() => setCheckoutProduct(null)}
+          product={cartCheckoutItems ? cartCheckoutItems[0] : checkoutProduct}
+          cartItems={cartCheckoutItems}
+          sizes={
+            cartCheckoutItems ? [] : checkoutProduct.options || []
+          }
+          getStock={(prod, option) => stockOf(prod, option)}
+          renderAddressPicker={(value, onChange) => (
+            <AddressPicker
+              value={value}
+              onChange={onChange}
+              placeholder="Region, Province, City, Barangay"
+            />
+          )}
+          formatAddress={(a) => formatFullAddress(a, { withPostal: true })}
+          onOrderPlaced={async (orders, info) => {
+            if (!cartCheckoutItems) {
+              const { option, qty } = info;
+              // Offer the optional seller review once the buyer leaves the sheet.
+              if (currentUser) {
+                setCartReviewItems((prev) => [
+                  ...prev,
+                  { ...checkoutProduct, selectedOption: option, qty }
+                ]);
+                // Tell the seller in chat so they can accept or cancel.
+                postPurchaseMessages(
+                  [{ ...checkoutProduct, selectedOption: option, qty }],
+                  currentUser,
+                  [orders]
+                );
+              }
+              return commitStockForOrder([
+                { ...checkoutProduct, selectedOption: option, qty }
+              ]);
+            }
+            // Bag checkout: use up stock, record the order, tell the sellers.
+            const placedItems = info.items;
+            await commitStockForOrder(placedItems);
+            const placedKeys = new Set(placedItems.map((it) => it.cartKey));
+            const remaining = cart.filter((it) => !placedKeys.has(it.cartKey));
+            setCart(remaining);
+            // Partly ordered: drop the ordered items from the sheet so they
+            // are not ordered twice when the buyer tries again.
+            if (info.partial) {
+              setCartCheckoutItems((prev) =>
+                prev ? prev.filter((it) => !placedKeys.has(it.cartKey)) : prev
+              );
+            }
+            if (remaining.length === 0) setAppliedPromo('');
+            if (currentUser) {
+              const total = (orders || []).reduce(
+                (sum, o) => sum + Number(o.grand_total || 0),
+                0
+              );
+              setOrders((prev) => [
+                {
+                  id: Math.floor(100000 + Math.random() * 900000),
+                  userEmail: currentUser.email,
+                  date: new Date().toLocaleDateString('en-US', {
+                    month: 'short',
+                    day: 'numeric',
+                    year: 'numeric'
+                  }),
+                  total: formatMoney(total),
+                  items: placedItems
+                },
+                ...prev
+              ]);
+              postPurchaseMessages(placedItems, currentUser, orders || []);
+              setCartReviewItems((prev) => [...prev, ...placedItems]);
+            }
+          }}
+          profile={
+            currentUser
+              ? {
+                  id: currentUser.id || '',
+                  name: currentUser.name || '',
+                  phone: currentUser.phone || '',
+                  addressObj: currentUser.address || null,
+                  address:
+                    formatFullAddress(currentUser.address, {
+                      withPostal: true
+                    }) ||
+                    currentUser.location ||
+                    ''
+                }
+              : null
+          }
+          onRemoveItem={(cartKey) => {
+            removeFromCart(cartKey);
+            const next = (cartCheckoutItems || []).filter(
+              (it) => it.cartKey !== cartKey
+            );
+            if (next.length === 0) closeCheckoutSheet();
+            else setCartCheckoutItems(next);
+          }}
+          onClose={closeCheckoutSheet}
           onOrderComplete={() => {
-            setCheckoutProduct(null);
-            if (currentUser) setOrdersHubTab('BUYER');
+            closeCheckoutSheet();
+            if (!currentUser) return;
+            // Straight to My Orders, which now lives in the Profile.
+            setAccountHubTab('orders');
+            setShowAccountHub(true);
           }}
         />
       )}
@@ -7155,7 +9118,7 @@ export default function App() {
       {pendingBagItem && (
         <div
           className="bag-confirm-overlay"
-          onClick={() => setPendingBagItem(null)}
+          {...backdropClose(() => setPendingBagItem(null))}
         >
           <div
             className="bag-confirm-modal"
@@ -7164,48 +9127,119 @@ export default function App() {
             aria-modal="true"
             aria-labelledby="bag-confirm-title"
           >
+            <button
+              type="button"
+              className="bag-confirm-close"
+              aria-label="Close"
+              onClick={() => setPendingBagItem(null)}
+            >
+              ✕
+            </button>
             <h3 id="bag-confirm-title">Confirm Add to Bag</h3>
-            <p className="bag-confirm-sub">
-              Add this sneaker to your shopping bag?
-            </p>
+            <p className="bag-confirm-sub">Add this sneaker to your shopping bag?</p>
 
             <div className="bag-confirm-item">
-              {pendingBagItem.image && (
-                <img
-                  src={pendingBagItem.image}
-                  alt={pendingBagItem.name || pendingBagItem.title}
-                  className="bag-confirm-img"
-                />
-              )}
+              <div className="bag-confirm-media">
+                {pendingBagItem.image && (
+                  <img
+                    src={pendingBagItem.image}
+                    alt={pendingBagItem.name || pendingBagItem.title || 'Sneaker'}
+                    className="bag-confirm-img"
+                  />
+                )}
+              </div>
               <div className="bag-confirm-details">
-                <strong>
+                <strong className="bag-confirm-name">
                   {pendingBagItem.name || pendingBagItem.title || 'Sneaker'}
                 </strong>
-                <span>Size: {pendingBagItem.selectedSize}</span>
-                {pendingBagItem.pendingQuantity > 1 && (
-                  <span>Quantity: {pendingBagItem.pendingQuantity}</span>
+                {(pendingBagItem.subtitle || pendingBagItem.brand) && (
+                  <span className="bag-confirm-variant">
+                    {pendingBagItem.subtitle || pendingBagItem.brand}
+                  </span>
                 )}
-                <span className="bag-confirm-price">
-                  ₱{Number(pendingBagItem.price || 0).toLocaleString()}
-                </span>
+                <div className="bag-confirm-buy">
+                  <div className="bag-confirm-size">
+                    <span className="bag-confirm-size-label">
+                      {getOptionTypeName(pendingBagItem.optionLabel)}
+                    </span>
+                    {Array.isArray(pendingBagItem.options) &&
+                    pendingBagItem.options.length > 0 ? (
+                      <div
+                        className="bag-size-options"
+                        role="radiogroup"
+                        aria-label={getOptionTypeName(pendingBagItem.optionLabel)}
+                      >
+                        {pendingBagItem.options.map((opt) => {
+                          const soldOut = stockOf(pendingBagItem, opt) <= 0;
+                          return (
+                            <label
+                              key={opt}
+                              className="bag-size-option"
+                              title={soldOut ? `${opt} is sold out` : undefined}
+                            >
+                              <input
+                                type="radio"
+                                name="bag-size"
+                                value={opt}
+                                disabled={soldOut}
+                                checked={pendingBagItem.selectedSize === opt}
+                                onChange={() =>
+                                  setPendingBagItem((cur) =>
+                                    cur ? { ...cur, selectedSize: opt } : cur
+                                  )
+                                }
+                              />
+                              <span>{opt}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <span className="bag-confirm-size-fixed">
+                        {pendingBagItem.selectedSize}
+                      </span>
+                    )}
+                  </div>
+                  <div className="bag-confirm-priceblock">
+                    <span className="bag-confirm-price">
+                      {formatBagPrice(pendingBagItem.price)}
+                    </span>
+                    {pendingBagItem.pendingQuantity > 1 && (
+                      <span className="bag-confirm-qty">
+                        Qty: {pendingBagItem.pendingQuantity}
+                      </span>
+                    )}
+                  </div>
+                </div>
               </div>
             </div>
 
-            <div className="bag-confirm-actions">
-              <button
-                type="button"
-                className="bag-btn-cancel"
-                onClick={() => setPendingBagItem(null)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="bag-btn-confirm"
-                onClick={handleConfirmAddToBag}
-              >
-                Confirm Add to Bag
-              </button>
+            <div className="bag-confirm-footer">
+              <div className="bag-confirm-total">
+                <span>Total</span>
+                <strong>
+                  {formatBagPrice(
+                    Number(pendingBagItem.price || 0) *
+                      Math.max(1, Number(pendingBagItem.pendingQuantity) || 1)
+                  )}
+                </strong>
+              </div>
+              <div className="bag-confirm-actions">
+                <button
+                  type="button"
+                  className="bag-btn-cancel"
+                  onClick={() => setPendingBagItem(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="bag-btn-confirm"
+                  onClick={handleConfirmAddToBag}
+                >
+                  Confirm Add to Bag
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -7217,35 +9251,28 @@ export default function App() {
         </div>
       )}
 
-      {currentUser && ordersHubTab && (
-        <OrdersHubModal
-          initialTab={ordersHubTab}
-          onClose={() => setOrdersHubTab(null)}
-        />
-      )}
-
-      {currentUser && !checkoutProduct && !quickViewProduct && !showCart && !pendingBagItem && (
+      {currentUser &&
+        !checkoutProduct &&
+        !quickViewProduct &&
+        !showCart &&
+        !pendingBagItem &&
+        !showAccountHub &&
+        !isChatDrawerOpen && (
         <button
           type="button"
           className="floating-circle-btn"
-          aria-label="My Orders / Seller Center"
-          title="My Orders / Seller Center"
-          onClick={() => setOrdersHubTab('BUYER')}
+          aria-label={
+            totalUnreadChats > 0 ? `Chat (${totalUnreadChats} unread)` : 'Chat'
+          }
+          title="Chat"
+          onClick={openMessagesInbox}
         >
-          <svg
-            viewBox="0 0 24 24"
-            width="26"
-            height="26"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M6 3.5h12v17l-2.5-1.4L12 20.5l-3.5-1.4L6 20.5v-17Z" />
-            <path d="M9 8h6m-6 4h6m-6 4h3" />
-          </svg>
+          <Message2 solid color="#111111" size={26} />
+          {totalUnreadChats > 0 && (
+            <span className="inbox-pill-count">
+              {totalUnreadChats > 9 ? '9+' : totalUnreadChats}
+            </span>
+          )}
         </button>
       )}
     </div>

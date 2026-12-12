@@ -1,0 +1,12 @@
+metric,baseline,expected_load,controlled_stress
+virtual_users,1,1,1
+total_http_requests,47,241,486
+average_response_ms,283.81,247.52,226.33
+minimum_response_ms,161.05,158.05,148.12
+maximum_response_ms,500.60,592.47,742.39
+p50_response_ms,282.95,230.07,215.48
+p95_response_ms,413.15,415.21,334.84
+p99_response_ms,469.48,499.32,469.39
+throughput_rps,0.772,3.940,7.945
+http_error_rate_percent,0.00,0.00,0.00
+business_checks_percent,100.00,100.00,100.00

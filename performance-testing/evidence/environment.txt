@@ -1,0 +1,15 @@
+Application: SoleSyndicate
+Application version / Git commit: e6db2eb6
+Operating system: Microsoft Windows 11 Home Single Language
+Processor: Intel(R) Core(TM) i5-10300H CPU @ 2.50GHz
+RAM: 15.8 GB
+Web server: Vite 8.3.8 for local UI testing
+Programming language/runtime: JavaScript; Node.js/Vite
+Application framework: React 19.3.1
+Database: Supabase hosted PostgreSQL
+Database record count: 1 listing record
+Testing tool: Grafana k6 v2.4.0
+Testing environment: local Vite server http://127.0.0.1:5173; hosted Supabase REST endpoint
+External dependency configuration: no mutation, AI, payment, or Cloudinary traffic
+Load generator location: same Windows PC
+Test date: 2026-12-10
