@@ -454,19 +454,19 @@ async function analyzeShoeAndBarcodeFinal({
     await new Promise((r) => setTimeout(r, 600));
 
     return {
-      verdict: "FAKE",
+      verdict: "UNVERIFIED",
       confidence: 0,
-      detectedModel: "Unknown Sneaker",
+      detectedModel: "Not identified",
       extractedBarcodeOrSku: "Not analyzed",
       tagBrand: "",
       shoeBoxes: [],
       barcodeBoxes: [],
       checks: [
         {
-          area: "API Configuration Required",
+          area: "Visual Analysis",
           passed: false,
           detail:
-            "Add VITE_ROBOFLOW_API_KEY and VITE_GEMINI_API_KEY to frontend/.env and restart Vite.",
+            "Automatic verification is unavailable. This item has not been marked authentic or counterfeit.",
         },
       ],
     };
@@ -1060,7 +1060,8 @@ export default function AiShoeScanner() {
   };
 
   const isReal = result?.verdict === "REAL";
-  const verdictClass = isReal ? "authentic" : "fake";
+  const isUnverified = result?.verdict === "UNVERIFIED";
+  const verdictClass = isReal ? "authentic" : isUnverified ? "inconclusive" : "fake";
 
   return (
     <>
@@ -1450,18 +1451,21 @@ export default function AiShoeScanner() {
                   <div className="ss-verdict-icon">
                     {isReal ? (
                       <ShieldCheck solid size={54} />
+                    ) : isUnverified ? (
+                      <Info size={54} />
                     ) : (
                       <CircleX solid size={54} />
                     )}
                   </div>
-
                   <div className="ss-verdict-main">
-                    <strong className="ss-verdict-word">
-                      {isReal ? "Real" : "Fake"}
-                    </strong>
+                    <span className="ss-verdict-label">
+                      {isReal ? "✓ REAL" : isUnverified ? "? UNVERIFIED" : "✕ FAKE"}
+                    </span>
                     <span>
                       {isReal
                         ? "This sneaker appears to be authentic."
+                        : isUnverified
+                        ? "The scan could not verify this sneaker."
                         : "This sneaker may not be authentic."}
                     </span>
                   </div>

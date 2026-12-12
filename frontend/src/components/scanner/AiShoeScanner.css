@@ -801,6 +801,12 @@
   color: #b91c1c;
 }
 
+.ss-verdict-card.inconclusive {
+  border-color: #fcd34d;
+  background: linear-gradient(180deg, #fef3c7 0%, #fef9c3 100%);
+  color: #92400e;
+}
+
 .ss-verdict-icon {
   display: grid;
   place-items: center;
@@ -819,6 +825,11 @@
 .ss-verdict-card.fake .ss-verdict-main,
 .ss-verdict-card.fake .ss-verdict-conf {
   border-color: rgba(185, 28, 28, 0.25);
+}
+
+.ss-verdict-card.inconclusive .ss-verdict-main,
+.ss-verdict-card.inconclusive .ss-verdict-conf {
+  border-color: rgba(146, 64, 14, 0.25);
 }
 
 .ss-verdict-word {

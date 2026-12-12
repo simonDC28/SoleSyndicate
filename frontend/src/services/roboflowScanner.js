@@ -91,9 +91,18 @@ export async function analyzeSneakerWithRoboflow({
   modelHint = ''
 }) {
   if (!ROBOFLOW_API_KEY && !GEMINI_API_KEY) {
-    throw new Error(
-      'Missing VITE_ROBOFLOW_API_KEY and VITE_GEMINI_API_KEY in frontend/.env.'
-    );
+    return {
+      isAuthentic: false,
+      verdict: 'unverified',
+      verdictLabel: 'UNVERIFIED',
+      confidence: 0,
+      brand: modelHint ? modelHint.split(' ')[0].toUpperCase() : 'UNKNOWN',
+      modelName: modelHint || 'Sneaker Inspection',
+      skuOrBarcode: detectedBarcode || 'Not analyzed',
+      summary: 'Automatic verification is unavailable.',
+      checkpoints: ['Automatic verification is unavailable for this photo'],
+      predictions: []
+    };
   }
 
   const base64Image = imageDataUrl.includes(',')

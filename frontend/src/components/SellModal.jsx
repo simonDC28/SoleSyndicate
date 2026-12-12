@@ -108,7 +108,7 @@ export default function SellModal({
     } catch (err) {
       setSellFormError(
         err.message ||
-          'Unable to verify sneaker authenticity with Roboflow. Check VITE_ROBOFLOW_API_KEY and VITE_ROBOFLOW_MODEL in frontend/.env.'
+          'Unable to complete automatic sneaker verification.'
       );
     } finally {
       setIsScanningPhoto(false);
