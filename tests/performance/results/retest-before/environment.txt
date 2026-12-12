@@ -1,0 +1,12 @@
+﻿Application: SoleSyndicate
+Git commit: e6db2eb6
+Operating system: Microsoft Windows 11 Home Single Language
+Processor: Intel(R) Core(TM) i5-10300H CPU @ 2.50GHz
+RAM: 15.8 GB
+Testing tool: k6.exe v2.4.0 (commit/dd9395906d, go1.26.11, windows/amd64)
+Target: Supabase REST /rest/v1/listings (query mode: app)
+Load generator: this PC (SHINRO)
+Workloads: baseline 1 VU, load 10 VUs, stress 20 VUs, 120s each, think time 8s
+Started: 2026-12-10 20:15:41 +08:00
+stress_start: 2026-12-10 20:15:41
+stress_end: 2026-12-10 20:17:46 exit=0

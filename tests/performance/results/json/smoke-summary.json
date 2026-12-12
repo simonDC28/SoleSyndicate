@@ -1,0 +1,204 @@
+{
+    "metrics": {
+        "iteration_duration": {
+            "p(90)": 1366.0934399999999,
+            "p(95)": 1474.7778199999998,
+            "p(99)": 1561.725324,
+            "avg": 1300.1229624999999,
+            "min": 1239.3445,
+            "med": 1265.3319000000001,
+            "max": 1583.4622,
+            "p(50)": 1265.3319000000001
+        },
+        "iterations": {
+            "count": 8,
+            "rate": 0.769158017236389
+        },
+        "http_req_sending": {
+            "p(99)": 0.2878349999999999,
+            "avg": 0.0386875,
+            "min": 0,
+            "med": 0,
+            "max": 0.3095,
+            "p(50)": 0,
+            "p(90)": 0.09284999999999995,
+            "p(95)": 0.20117499999999983
+        },
+        "http_req_receiving": {
+            "p(90)": 2.988229999999999,
+            "p(95)": 4.684364999999997,
+            "p(99)": 6.041272999999999,
+            "avg": 1.1206749999999999,
+            "min": 0,
+            "med": 0.1618,
+            "max": 6.3805,
+            "p(50)": 0.1618
+        },
+        "http_reqs": {
+            "count": 8,
+            "rate": 0.769158017236389
+        },
+        "data_received": {
+            "count": 19147,
+            "rate": 1840.8835695031423
+        },
+        "http_req_tls_handshaking": {
+            "med": 0,
+            "max": 100.3668,
+            "p(50)": 0,
+            "p(90)": 30.11003999999998,
+            "p(95)": 65.23841999999995,
+            "p(99)": 93.34112399999997,
+            "avg": 12.54585,
+            "min": 0
+        },
+        "vus": {
+            "value": 1,
+            "min": 1,
+            "max": 1
+        },
+        "data_sent": {
+            "count": 2281,
+            "rate": 219.3061796645254
+        },
+        "http_req_blocked": {
+            "med": 0,
+            "max": 262.3733,
+            "p(50)": 0,
+            "p(90)": 78.71198999999994,
+            "p(95)": 170.54264499999985,
+            "p(99)": 244.0071689999999,
+            "avg": 32.7966625,
+            "min": 0
+        },
+        "listings_workflow_duration": {
+            "min": 238.1492,
+            "med": 262.7587,
+            "max": 271.5235,
+            "p(50)": 262.7587,
+            "p(90)": 269.87416,
+            "p(95)": 270.69883,
+            "p(99)": 271.358566,
+            "avg": 259.065125
+        },
+        "checks": {
+            "passes": 40,
+            "fails": 0,
+            "thresholds": {
+                "rate>0.99": false
+            },
+            "value": 1
+        },
+        "http_req_failed": {
+            "passes": 0,
+            "fails": 8,
+            "thresholds": {
+                "rate<0.01": false,
+                "rate<0.10": false
+            },
+            "value": 0
+        },
+        "http_req_duration{expected_response:true}": {
+            "med": 262.7587,
+            "max": 271.5235,
+            "p(50)": 262.7587,
+            "p(90)": 269.87416,
+            "p(95)": 270.69883,
+            "p(99)": 271.358566,
+            "avg": 259.065125,
+            "min": 238.1492
+        },
+        "http_req_waiting": {
+            "p(90)": 269.78131,
+            "p(95)": 270.497655,
+            "p(99)": 271.070731,
+            "avg": 257.9057625,
+            "min": 236.6148,
+            "med": 259.56845,
+            "max": 271.214,
+            "p(50)": 259.56845
+        },
+        "http_req_connecting": {
+            "avg": 6.5052625,
+            "min": 0,
+            "med": 0,
+            "max": 52.0421,
+            "p(50)": 0,
+            "p(90)": 15.61262999999999,
+            "p(95)": 33.82736499999997,
+            "p(99)": 48.399152999999984
+        },
+        "listings_rows_returned": {
+            "p(95)": 1,
+            "p(99)": 1,
+            "avg": 1,
+            "min": 1,
+            "med": 1,
+            "max": 1,
+            "p(50)": 1,
+            "p(90)": 1
+        },
+        "vus_max": {
+            "value": 1,
+            "min": 1,
+            "max": 1
+        },
+        "http_req_duration": {
+            "p(50)": 262.7587,
+            "p(90)": 269.87416,
+            "p(95)": 270.69883,
+            "p(99)": 271.358566,
+            "avg": 259.065125,
+            "min": 238.1492,
+            "med": 262.7587,
+            "max": 271.5235,
+            "thresholds": {
+                "avg<1000": false,
+                "p(95)<2000": false
+            }
+        }
+    },
+    "root_group": {
+        "name": "",
+        "path": "",
+        "id": "d41d8cd98f00b204e9800998ecf8427e",
+        "groups": {},
+        "checks": {
+            "HTTP status is 200": {
+                "id": "b99cf5b69b226f5caf2d6bf2ec0a940e",
+                "passes": 8,
+                "fails": 0,
+                "name": "HTTP status is 200",
+                "path": "::HTTP status is 200"
+            },
+            "Response is a JSON array": {
+                "name": "Response is a JSON array",
+                "path": "::Response is a JSON array",
+                "id": "9720c3bf824d414a56bfb7b01c0351da",
+                "passes": 8,
+                "fails": 0
+            },
+            "Every listing has id, brand and name": {
+                "path": "::Every listing has id, brand and name",
+                "id": "7e625b6ef55fa29d07e45d09ee4f3eb3",
+                "passes": 8,
+                "fails": 0,
+                "name": "Every listing has id, brand and name"
+            },
+            "Every price is a valid non-negative number": {
+                "name": "Every price is a valid non-negative number",
+                "path": "::Every price is a valid non-negative number",
+                "id": "14c05754e1212508bccf854ea11f9e90",
+                "passes": 8,
+                "fails": 0
+            },
+            "Listings are newest first": {
+                "passes": 8,
+                "fails": 0,
+                "name": "Listings are newest first",
+                "path": "::Listings are newest first",
+                "id": "5c7373a9bb60df83764e80d8252097aa"
+            }
+        }
+    }
+}

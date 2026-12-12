@@ -9,8 +9,116 @@ import {
   readCachedOrders,
   formatPHP,
   transitionOrder,
-} from '../../services/transactionService';
+} from '../../middleware/transactionService';
 import './transactions.css';
+
+const Icon = ({ children, size = 16 }) => (
+  <svg
+    className="tx-icon"
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    {children}
+  </svg>
+);
+const ClockIcon = (p) => (
+  <Icon {...p}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 7v5l3 2" />
+  </Icon>
+);
+const CalendarIcon = (p) => (
+  <Icon {...p}>
+    <rect x="3.5" y="5" width="17" height="15.5" rx="3" />
+    <path d="M8 3v4M16 3v4M3.5 10h17" />
+  </Icon>
+);
+const TrashIcon = (p) => (
+  <Icon {...p}>
+    <path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13M10 11v5M14 11v5" />
+  </Icon>
+);
+const ChevronIcon = (p) => (
+  <Icon {...p}>
+    <path d="M6 9l6 6 6-6" />
+  </Icon>
+);
+const BagIcon = (p) => (
+  <Icon {...p}>
+    <path d="M6 8h12l1 12H5L6 8z" />
+    <path d="M9 8V6a3 3 0 0 1 6 0v2" />
+  </Icon>
+);
+const TruckIcon = (p) => (
+  <Icon {...p}>
+    <path d="M3 6h11v9H3z" />
+    <path d="M14 9h4l3 3v3h-7z" />
+    <circle cx="7" cy="17.5" r="1.8" />
+    <circle cx="17" cy="17.5" r="1.8" />
+  </Icon>
+);
+const XIcon = (p) => (
+  <Icon {...p}>
+    <path d="M6 6l12 12M18 6L6 18" />
+  </Icon>
+);
+const CartIcon = (p) => (
+  <Icon {...p}>
+    <path d="M3 4h2.5l2 11h10l2-8H7" />
+    <circle cx="9.5" cy="19" r="1.4" />
+    <circle cx="17" cy="19" r="1.4" />
+  </Icon>
+);
+const BoxIcon = (p) => (
+  <Icon {...p}>
+    <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z" />
+    <path d="M4 7.5L12 12l8-4.5M12 12v9" />
+  </Icon>
+);
+const CheckIcon = (p) => (
+  <Icon {...p}>
+    <path d="M5 12.5l4.5 4.5L19 7.5" />
+  </Icon>
+);
+const TagIcon = (p) => (
+  <Icon {...p}>
+    <path d="M3 12V4h8l10 10-8 8z" />
+    <circle cx="7.5" cy="8.5" r="1.2" />
+  </Icon>
+);
+const StoreIcon = (p) => (
+  <Icon {...p}>
+    <path d="M4 9l1.5-5h13L20 9" />
+    <path d="M4 9a2.5 2.5 0 0 0 5 0 2.5 2.5 0 0 0 5 0 2.5 2.5 0 0 0 5 0" />
+    <path d="M5 11.5V20h14v-8.5M10 20v-5h4v5" />
+  </Icon>
+);
+const ShoeIcon = (p) => (
+  <Icon {...p}>
+    <path d="M3 16.5V13l4.5-1.5L10 9l2 2.5 5 1.5c2 .5 4 1.5 4 3.5v1H3z" />
+  </Icon>
+);
+
+// Product picture. If the link is empty or broken, show a neutral shoe tile instead.
+function OrderThumb({ src }) {
+  const [failed, setFailed] = useState(false);
+  return (
+    <div className="tx-thumb-tile">
+      {src && !failed ? (
+        <img src={src} alt="" onError={() => setFailed(true)} />
+      ) : (
+        <ShoeIcon size={30} />
+      )}
+    </div>
+  );
+}
 
 const STATUS_META = {
   UNPAID: { label: 'To Pay', cls: 'warn' },
@@ -37,6 +145,68 @@ function formatOrderTime(value) {
     hour: 'numeric',
     minute: '2-digit',
   });
+}
+
+// "Dec 12, 2026"
+function formatShortDate(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleDateString('en-PH', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+// The progress steps under an order: Placed -> Processing -> Shipped -> Delivered.
+// Only reads the order's current status and saved log; nothing here changes an order.
+function buildTrackSteps(order) {
+  const logs = order.order_status_logs || [];
+  const logDate = (...statuses) =>
+    formatShortDate(logs.find((l) => statuses.includes(l.to_status))?.created_at);
+  const timelineDate = (label) =>
+    formatShortDate((order.timeline || []).find(([l]) => l === label)?.[1]);
+
+  if (order.status === 'CANCELLED') {
+    return [
+      { key: 'placed', label: 'Order Placed', icon: CartIcon, state: 'done', sub: formatShortDate(order.created_at) || 'Done' },
+      { key: 'cancelled', label: 'Cancelled', icon: XIcon, state: 'bad', sub: formatShortDate(order.updated_at) || logDate('CANCELLED') || 'Cancelled' },
+    ];
+  }
+
+  let reached = 0;
+  if (['AWAITING_SHIPMENT', 'AWAITING_COLLECTION'].includes(order.status)) reached = 1;
+  if (order.status === 'IN_TRANSIT' || order.sellerStage === 'DELIVERING') reached = 2;
+  if (['DELIVERED', 'COMPLETED', 'RETURN_REQUESTED', 'REFUNDED'].includes(order.status)) reached = 3;
+
+  const steps = [
+    { key: 'placed', label: 'Order Placed', icon: CartIcon, date: formatShortDate(order.created_at) },
+    { key: 'processing', label: 'Processing', icon: BoxIcon, date: logDate('AWAITING_SHIPMENT', 'AWAITING_COLLECTION') },
+    { key: 'shipped', label: 'Shipped', icon: TruckIcon, date: logDate('IN_TRANSIT') },
+    { key: 'delivered', label: 'Delivered', icon: CheckIcon, date: timelineDate('Delivered') || logDate('DELIVERED') },
+  ];
+  return steps.map((st, i) => ({
+    ...st,
+    // The first and last steps are finished as soon as they are reached.
+    state:
+      i < reached
+        ? 'done'
+        : i === reached
+        ? i === 0 || i === steps.length - 1
+          ? 'done'
+          : 'current'
+        : 'pending',
+    sub:
+      i < reached
+        ? st.date || 'Done'
+        : i === reached
+        ? st.date || (i === 0 || i === steps.length - 1 ? 'Done' : 'In progress')
+        : 'Pending',
+  }));
+}
+
+function statusIcon(cls) {
+  if (cls === 'transit') return TruckIcon;
+  if (cls === 'ok') return CheckIcon;
+  if (cls === 'bad') return XIcon;
+  return ClockIcon;
 }
 
 // The dated steps shown under an order: when it was delivered, received, cancelled...
@@ -76,6 +246,7 @@ function readHidden(userId, role) {
 
 export default function OrdersHubModal({
   initialTab = 'BUYER',
+  views = ['BUYER', 'SELLER'], // which views this account has: Buyer = My Orders, Seller = Seller Center
   userId,
   orderDecisions = {},
   chatOrders = [],
@@ -87,16 +258,26 @@ export default function OrdersHubModal({
   onClose,
   embedded = false, // true = drawn inside the Profile instead of its own pop-up
 }) {
-  const [role, setRole] = useState(initialTab);
+  const firstView = views.includes(initialTab) ? initialTab : views[0];
+  const [role, setRole] = useState(firstView);
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [orders, setOrders] = useState([]);
   const [walletData, setWalletData] = useState(null);
   const [expandedId, setExpandedId] = useState(null);
   const [busyId, setBusyId] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
-  const [hidden, setHidden] = useState(() => readHidden(userId, initialTab));
+  const [hidden, setHidden] = useState(() => readHidden(userId, firstView));
   const [confirmRemoveKey, setConfirmRemoveKey] = useState(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+
+  // If the account type does not include the view being shown, switch to one it does.
+  useEffect(() => {
+    if (!views.includes(role)) {
+      setRole(views[0]);
+      setStatusFilter('ALL');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [views.join('|')]);
 
   // Each view (My Orders / Seller Center) keeps its own removed list.
   useEffect(() => {
@@ -242,6 +423,7 @@ export default function OrdersHubModal({
             id: `chat-${c.order_number}`,
             fromChat: true,
             threadKey: c.threadKey,
+            listing_id: c.listing_id,
             order_number: c.order_number,
             status: 'AWAITING_SHIPMENT',
             payment_method: 'COD',
@@ -306,24 +488,40 @@ export default function OrdersHubModal({
         )}
 
         <div className="tx-body">
-          <label className="tx-mode-select">
-            <span>View</span>
-            <select
-              value={role}
-              onChange={(e) => {
-                setRole(e.target.value);
-                setStatusFilter('ALL');
-              }}
-            >
-              <option value="BUYER">My Orders</option>
-              <option value="SELLER">Seller Center</option>
-            </select>
-          </label>
+          {views.length > 1 ? (
+            <div className="tx-view-switch" role="tablist" aria-label="Orders view">
+              {views
+                .filter((v) => v === 'BUYER' || v === 'SELLER')
+                .map((v) => {
+                  const ViewIcon = v === 'SELLER' ? StoreIcon : BagIcon;
+                  return (
+                    <button
+                      key={v}
+                      type="button"
+                      role="tab"
+                      aria-selected={role === v}
+                      className={`tx-view-btn${role === v ? ' active' : ''}`}
+                      onClick={() => {
+                        setRole(v);
+                        setStatusFilter('ALL');
+                      }}
+                    >
+                      <ViewIcon size={17} />
+                      {v === 'SELLER' ? 'Seller Center' : 'My Orders'}
+                    </button>
+                  );
+                })}
+            </div>
+          ) : (
+            <h3 className="tx-view-title">{role === 'SELLER' ? 'Seller Center' : 'My Orders'}</h3>
+          )}
 
           {/* Filter Tabs */}
           <div className="tx-tabs">
             {[
               { id: 'ALL', label: 'All' },
+              // Orders the seller has not accepted or declined yet.
+              { id: 'PENDING_SELLER', label: role === 'SELLER' ? 'To Accept' : 'Waiting' },
               { id: 'UNPAID', label: 'To Pay' },
               { id: 'DELIVERING', label: 'Delivering' },
               { id: 'AWAITING_SHIPMENT', label: 'To Ship' },
@@ -408,33 +606,65 @@ export default function OrdersHubModal({
 
                   return (
                     <div key={order.id} className="tx-order-card" data-status={order.status}>
-                      <div className="tx-order-top">
-                        <div>
-                          <strong>{order.order_number}</strong>
-                          <span className="tx-muted"> · {order.payment_method} ({order.payment_status})</span>
+                      <div className="tx-oc-head">
+                        <div className="tx-oc-id">
+                          <span className="tx-oc-bag">
+                            <BagIcon size={26} />
+                          </span>
+                          <div className="tx-oc-id-text">
+                            <strong>Order #{order.order_number}</strong>
+                            {order.created_at && (
+                              <span className="tx-oc-created">
+                                <CalendarIcon size={16} />
+                                Created: {formatOrderTime(order.created_at)}
+                              </span>
+                            )}
+                          </div>
                         </div>
-                        <span className={`tx-status ${meta.cls}`}>{meta.label}</span>
+                        <span className="tx-oc-sep" aria-hidden="true" />
+                        <span
+                          className={`tx-pay-chip ${
+                            /paid|success/i.test(order.payment_status || '') ? 'paid' : 'pending'
+                          }`}
+                        >
+                          <ClockIcon size={16} />
+                          {order.payment_method} {order.payment_status}
+                        </span>
+                        {(() => {
+                          const StatusIcon = statusIcon(meta.cls);
+                          return (
+                            <span className={`tx-status tx-oc-status ${meta.cls}`}>
+                              <StatusIcon size={18} />
+                              {meta.label}
+                            </span>
+                          );
+                        })()}
                       </div>
 
-                      <div className="tx-order-dates">
-                        {order.created_at && (
-                          <span>Ordered: {formatOrderTime(order.created_at)}</span>
-                        )}
-                        {order.timeline.map(([label, at]) => (
-                          <span key={label}>
-                            {label}: {formatOrderTime(at)}
-                          </span>
-                        ))}
-                      </div>
+                      {order.timeline.length > 0 && (
+                        <div className="tx-order-dates">
+                          {order.timeline.map(([label, at]) => (
+                            <span key={label}>
+                              {label}: {formatOrderTime(at)}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {order.status === 'PENDING_SELLER' && (
+                        <div className="tx-pending-note">
+                          {role === 'SELLER'
+                            ? 'Accept or decline this order. It only moves on once you answer.'
+                            : 'Waiting for the seller to accept or decline this order.'}
+                        </div>
+                      )}
 
                       {order.cancelReason && order.status === 'CANCELLED' && (
                         <div className="tx-muted tx-cancel-reason">{order.cancelReason}</div>
                       )}
 
                       <div className="tx-product-row">
-                        {order.item_snapshot?.image && (
-                          <img src={order.item_snapshot.image} alt="" className="tx-thumb-sm" />
-                        )}
+                        <OrderThumb src={order.item_snapshot?.image} />
                         <div className="tx-product-info">
                           <h4>{order.item_snapshot?.title}</h4>
                           <div className="tx-muted">
@@ -444,23 +674,73 @@ export default function OrdersHubModal({
                             )}
                           </div>
                         </div>
+                        <span className="tx-oc-sep tall" aria-hidden="true" />
                         <div className="tx-order-price">
                           <strong>{formatPHP(order.grand_total)}</strong>
                           {role === 'SELLER' && (
-                            <small>Net: {formatPHP(order.seller_net_payout)}</small>
+                            <small className="tx-oc-chip">Net: {formatPHP(order.seller_net_payout)}</small>
                           )}
+                          {role !== 'SELLER' &&
+                            (() => {
+                              const was = Number(order.item_snapshot?.original_price);
+                              const now = Number(order.item_snapshot?.unit_price ?? order.unit_price);
+                              const saved =
+                                was > now && now > 0 ? (was - now) * (Number(order.quantity) || 1) : 0;
+                              return saved > 0 ? (
+                                <small className="tx-oc-chip">
+                                  <TagIcon size={15} />
+                                  You saved {formatPHP(saved)}
+                                </small>
+                              ) : null;
+                            })()}
                         </div>
                       </div>
 
                       {/* Action Bar (Driven Strictly by Role + Current Status) */}
-                      <div className="tx-order-actions">
+                      <div className="tx-oc-track">
                         <button
-                          className="tx-link"
+                          className={`tx-link tx-timeline-toggle${isExpanded ? ' open' : ''}`}
                           onClick={() => setExpandedId(isExpanded ? null : order.id)}
                         >
+                          <span className="tx-oc-clock">
+                            <ClockIcon size={22} />
+                          </span>
                           {isExpanded ? 'Hide Timeline' : `Audit Timeline (${order.order_status_logs?.length || 0})`}
+                          <ChevronIcon size={18} />
                         </button>
 
+                        <ol className="tx-steps">
+                          {buildTrackSteps(order).map((st) => {
+                            const StepIcon = st.icon;
+                            return (
+                              <li key={st.key} className={`tx-step ${st.state}`}>
+                                <span className="tx-step-dot">
+                                  <StepIcon size={20} />
+                                </span>
+                                <span className="tx-step-label">{st.label}</span>
+                                <span className="tx-step-sub">{st.sub}</span>
+                              </li>
+                            );
+                          })}
+                        </ol>
+
+                        {isExpanded && (
+                          <div className="tx-timeline">
+                            {(order.order_status_logs || []).map((log) => (
+                              <div key={log.id} className="tx-timeline-item">
+                                <span className="tx-dot" />
+                                <div>
+                                  <strong>{log.to_status}</strong> <span className="tx-muted">({log.actor_role})</span>
+                                  <p>{log.note}</p>
+                                  <small>{new Date(log.created_at).toLocaleString()}</small>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="tx-order-actions">
                         <div className="tx-btn-group">
                           {/* BUYER ACTIONS */}
                           {role === 'BUYER' && order.status === 'UNPAID' && (
@@ -508,6 +788,7 @@ export default function OrdersHubModal({
                                 })
                               }
                             >
+                              <XIcon size={17} />
                               Cancel Order
                             </button>
                           )}
@@ -542,6 +823,79 @@ export default function OrdersHubModal({
                           )}
 
                           {/* SELLER ACTIONS */}
+                          {role === 'SELLER' && order.status === 'PENDING_SELLER' && (
+                            <>
+                              <button
+                                className="tx-btn-ghost"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  runAction(order.id, async () => {
+                                    const threadKey =
+                                      order.threadKey ||
+                                      chatOrders.find(
+                                        (c) => c.order_number === order.order_number
+                                      )?.threadKey;
+                                    if (!threadKey) {
+                                      throw new Error("Could not find this order's chat.");
+                                    }
+                                    // The answer goes into the chat so the buyer sees it.
+                                    await onChatOrderDelivery(
+                                      { threadKey, order_number: order.order_number },
+                                      'cancelled'
+                                    );
+                                    if (!order.fromChat) {
+                                      try {
+                                        await transitionOrder({
+                                          orderId: order.id,
+                                          nextStatus: 'CANCELLED',
+                                          actorRole: 'SELLER',
+                                          note: 'Seller declined the order',
+                                        });
+                                      } catch (err) {
+                                        // The chat answer already cancels it on screen.
+                                        console.warn('Order list not updated:', err.message);
+                                      }
+                                    }
+                                    // The pairs go back into the product's stock.
+                                    try {
+                                      await onOrderCancelled?.(
+                                        order.fromChat ? { ...order, id: undefined } : order
+                                      );
+                                    } catch (stockErr) {
+                                      console.warn('Could not return stock:', stockErr);
+                                    }
+                                    setStatusFilter('ISSUE');
+                                  })
+                                }
+                              >
+                                Decline
+                              </button>
+                              <button
+                                className="tx-btn-primary"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  runAction(order.id, async () => {
+                                    const threadKey =
+                                      order.threadKey ||
+                                      chatOrders.find(
+                                        (c) => c.order_number === order.order_number
+                                      )?.threadKey;
+                                    if (!threadKey) {
+                                      throw new Error("Could not find this order's chat.");
+                                    }
+                                    await onChatOrderDelivery(
+                                      { threadKey, order_number: order.order_number },
+                                      'accepted'
+                                    );
+                                    // Show where the accepted order went.
+                                    setStatusFilter('DELIVERING');
+                                  })
+                                }
+                              >
+                                Accept
+                              </button>
+                            </>
+                          )}
                           {role === 'SELLER' && order.sellerStage === 'DELIVERING' && (
                             <>
                               <span className="tx-receive-q">Was it delivered?</span>
@@ -677,57 +1031,41 @@ export default function OrdersHubModal({
                               Approve Refund & Restore Stock
                             </button>
                           )}
+                          {confirmRemoveKey !== orderKey(order) && (
+                            <button
+                              className="tx-btn-remove"
+                              disabled={isBusy}
+                              onClick={() =>
+                                FINISHED_STATUSES.includes(order.status)
+                                  ? hideOrders([orderKey(order)])
+                                  : setConfirmRemoveKey(orderKey(order))
+                              }
+                            >
+                              <TrashIcon size={17} />
+                              Remove
+                            </button>
+                          )}
                         </div>
                       </div>
 
-                      <div className="tx-remove-row">
-                        {confirmRemoveKey === orderKey(order) ? (
-                          <div className="tx-confirm-box">
-                            <span>
-                              This order is still in progress. Remove it from your list? It stays
-                              active.
-                            </span>
-                            <button
-                              className="tx-btn-confirm-remove"
-                              onClick={() => hideOrders([orderKey(order)])}
-                            >
-                              Yes, remove
-                            </button>
-                            <button
-                              className="tx-btn-ghost"
-                              onClick={() => setConfirmRemoveKey(null)}
-                            >
-                              Keep
-                            </button>
-                          </div>
-                        ) : (
+                      {confirmRemoveKey === orderKey(order) && (
+                        <div className="tx-confirm-box">
+                          <span>
+                            This order is still in progress. Remove it from your list? It stays
+                            active.
+                          </span>
                           <button
-                            className="tx-btn-remove"
-                            disabled={isBusy}
-                            onClick={() =>
-                              FINISHED_STATUSES.includes(order.status)
-                                ? hideOrders([orderKey(order)])
-                                : setConfirmRemoveKey(orderKey(order))
-                            }
+                            className="tx-btn-confirm-remove"
+                            onClick={() => hideOrders([orderKey(order)])}
                           >
-                            Remove
+                            Yes, remove
                           </button>
-                        )}
-                      </div>
-
-                      {/* Audit Timeline */}
-                      {isExpanded && (
-                        <div className="tx-timeline">
-                          {(order.order_status_logs || []).map((log) => (
-                            <div key={log.id} className="tx-timeline-item">
-                              <span className="tx-dot" />
-                              <div>
-                                <strong>{log.to_status}</strong> <span className="tx-muted">({log.actor_role})</span>
-                                <p>{log.note}</p>
-                                <small>{new Date(log.created_at).toLocaleString()}</small>
-                              </div>
-                            </div>
-                          ))}
+                          <button
+                            className="tx-btn-ghost"
+                            onClick={() => setConfirmRemoveKey(null)}
+                          >
+                            Keep
+                          </button>
                         </div>
                       )}
                     </div>

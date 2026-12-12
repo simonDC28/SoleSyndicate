@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import gsap from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import './portale.css';
@@ -40,6 +40,12 @@ export default function Portale({ onTheme, onShop, onSell, onMore }) {
   const counterValue = useRef({ v: 0 });
   const stateRef = useRef({ scale: 0, face: 0, flash: 0, p: 0 });
   const [images, setImages] = useState(null); // { photo, hero, ready }
+
+  // Lock the page before the very first paint, so things that wait for the intro (like the
+  // floating chat button) are already hidden on the loading screen.
+  useLayoutEffect(() => {
+    document.documentElement.setAttribute('data-locked', '');
+  }, []);
 
   // Links to "#" must not rewind the pinned page.
   useEffect(() => {

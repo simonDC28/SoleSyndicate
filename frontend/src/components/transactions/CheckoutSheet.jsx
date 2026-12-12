@@ -9,7 +9,7 @@ import {
   placeOrder,
   previewCheckout,
   syncListingInventory,
-} from '../../services/transactionService';
+} from '../../middleware/transactionService';
 import './transactions.css';
 
 export default function CheckoutSheet({
@@ -83,7 +83,7 @@ export default function CheckoutSheet({
     profile?.addressObj || { country: '', region: '', province: '', city: '', barangay: '' }
   );
   const [street, setStreet] = useState('');
-  const [postalCode, setPostalCode] = useState(profile?.addressObj?.postalCode || '');
+  const postalCode = profile?.addressObj?.postalCode || '';
   const rebuildAddress = (obj, st, pc) => {
     const text = formatAddress ? formatAddress({ ...obj, street: st, postalCode: pc }) : '';
     if (text) setAddress((prev) => ({ ...prev, fullAddress: text }));
@@ -471,17 +471,6 @@ export default function CheckoutSheet({
                         rebuildAddress(addrObj, e.target.value, postalCode);
                       }}
                       placeholder="House no. / Street (optional)"
-                    />
-                    <input
-                      value={postalCode}
-                      inputMode="numeric"
-                      maxLength={10}
-                      onChange={(e) => {
-                        const v = e.target.value.replace(/[^A-Za-z0-9 -]/g, '');
-                        setPostalCode(v);
-                        rebuildAddress(addrObj, street, v);
-                      }}
-                      placeholder="Postal code"
                     />
                   </>
                 ) : (

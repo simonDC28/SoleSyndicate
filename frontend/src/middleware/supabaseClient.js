@@ -651,12 +651,13 @@ export async function purchaseListingStockInSupabase(items) {
   return true;
 }
 
-// A cancelled order gives its pairs back. The database function checks the order is
-// really cancelled and does it only once per order.
-export async function restoreListingStockInSupabase(orderId) {
-  if (!supabase || !orderId) return false;
+// A cancelled order gives its pairs back. The database function reads the pairs and size
+// from the order's own purchase message, checks the order is really cancelled, and does it
+// only once per order. Returns true = stock was added back, false = nothing to do.
+export async function restoreListingStockInSupabase(orderNumber) {
+  if (!supabase || !orderNumber) return false;
   const { data, error } = await supabase.rpc('restore_listing_stock_for_order', {
-    p_order_id: String(orderId)
+    p_order_number: String(orderNumber)
   });
   if (error) {
     const message = error.message || '';

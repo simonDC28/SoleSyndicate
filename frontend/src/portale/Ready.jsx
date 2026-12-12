@@ -3,6 +3,7 @@ import Words from './Words';
 import Wordmark from './Wordmark';
 import ShoeCarousel from './ShoeCarousel';
 import sambaModel from '../assets/portale/samba.glb?url';
+import sambaPoster from '../assets/portale/samba-poster.png';
 import cloudmonsterModel from '../assets/portale/cloudmonster.glb?url';
 import cloudmonsterPoster from '../assets/portale/cloudmonster-poster.png';
 import dunkModel from '../assets/portale/dunk.glb?url';
@@ -17,33 +18,37 @@ import { COPY } from './copy';
 // how long each sneaker stays in front before the ring turns to the next one
 const ROTATE_MS = 6500;
 
-export default function Ready({ shoeImage, onMore, onStart }) {
+export default function Ready({ onMore, onStart }) {
   const shoes = [
-    { id: 'samba', label: 'Adidas Samba', model: sambaModel, poster: shoeImage, envIntensity: 1 },
+    { id: 'samba', label: 'Adidas', name: 'Adidas Samba', model: sambaModel, poster: sambaPoster, envIntensity: 1, xray: true },
     {
       id: 'cloudmonster',
-      label: 'On Cloudmonster',
+      label: 'On Cloud',
+      name: 'On Cloudmonster',
       model: cloudmonsterModel,
       poster: cloudmonsterPoster,
       envIntensity: 0.3 // white shoe: less light so its shape shows on the white page
     },
     {
       id: 'dunk',
-      label: 'Nike Dunk Low',
+      label: 'Nike',
+      name: 'Nike Dunk Low',
       model: dunkModel,
       poster: dunkPoster,
       envIntensity: 0.35
     },
     {
       id: 'vans-slip-on',
-      label: 'Vans Classic Slip-On',
+      label: 'Vans',
+      name: 'Vans Classic Slip-On',
       model: vansModel,
       poster: vansPoster,
       envIntensity: 0.3 // mostly white upper and sole
     },
     {
       id: 'puma-suede',
-      label: 'Puma Suede Classic',
+      label: 'Puma',
+      name: 'Puma Suede Classic',
       model: pumaModel,
       poster: pumaPoster,
       envIntensity: 0.5 // navy suede with a white sole and formstripe
@@ -119,6 +124,8 @@ export default function Ready({ shoeImage, onMore, onStart }) {
               type="button"
               className={`pt-shoe-switch-btn ${i === active ? 'is-active' : ''}`}
               aria-pressed={i === active}
+              aria-label={item.name ?? item.label}
+              title={item.name ?? item.label}
               onClick={() => setActive(i)}
             >
               {item.label}

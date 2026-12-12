@@ -150,6 +150,13 @@
   margin-bottom: 10px;
 }
 
+.ss-dropzone-icon-img {
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+  display: block;
+}
+
 .ss-dropzone-title {
   font-size: 14.5px;
   font-weight: 700;
@@ -543,7 +550,7 @@
   left: 0;
   right: 0;
   display: flex;
-  justify-content: space-around;
+  justify-content: center;
   align-items: center;
   gap: 8px;
   padding: 16px 10px;
@@ -577,7 +584,14 @@
   transform: scale(0.88);
 }
 
-.ss-camera-switch,
+/* Capture button stays centred; Close sits on the right */
+.ss-camera-controls .ss-camera-cancel {
+  position: absolute;
+  right: 14px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
 .ss-camera-cancel {
   background: rgba(15,23,42,0.85);
   color: white;
@@ -632,7 +646,6 @@
     width: 100%;
   }
 
-  .ss-camera-switch,
   .ss-camera-cancel {
     padding: 8px;
     font-size: 10px;
@@ -665,3 +678,357 @@
   color: #475569;
 }
 
+/* =====================================
+   RESULT SCREEN (AI SHOE SCAN)
+===================================== */
+
+/* header */
+.ss-scan-header {
+  margin-bottom: 16px;
+}
+
+.ss-scan-title-group {
+  gap: 12px;
+}
+
+.ss-scan-badge-ai {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: #facc15;
+  color: #111111;
+  font-size: 11.5px;
+  font-weight: 800;
+  padding: 6px 12px;
+  border-radius: 999px;
+  letter-spacing: 0.3px;
+  white-space: nowrap;
+}
+
+.ss-scan-header h3 {
+  font-size: 19px;
+  letter-spacing: -0.3px;
+}
+
+.ss-scan-close {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  background: #f1f3f5;
+  color: #111111;
+}
+
+/* the two photos */
+.ss-preview-grid {
+  position: relative;
+  width: 100%;
+}
+
+.ss-preview-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.ss-preview-photo {
+  position: relative;
+  overflow: hidden;
+  border-radius: 14px;
+  background: #0f172a;
+}
+
+.ss-preview-photo img {
+  display: block;
+  width: 100%;
+  height: 210px;
+  object-fit: cover;
+}
+
+.ss-photo-label {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.78);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.ss-preview-photo .ss-change-photo-btn {
+  z-index: 5;
+  right: 8px;
+  bottom: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.15;
+  text-align: left;
+}
+
+/* verdict card */
+.ss-scan-result {
+  margin-top: 16px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.ss-verdict-card {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 0;
+  padding: 14px 16px;
+  border-radius: 16px;
+  border: 1.5px solid #b7e4c7;
+  background: linear-gradient(180deg, #ecf9f0 0%, #e3f6ea 100%);
+  color: #15803d;
+}
+
+.ss-verdict-card.fake {
+  border-color: #f5b5b5;
+  background: linear-gradient(180deg, #fdeeee 0%, #fbe4e4 100%);
+  color: #b91c1c;
+}
+
+.ss-verdict-icon {
+  display: grid;
+  place-items: center;
+  padding-right: 14px;
+}
+
+.ss-verdict-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 0 14px;
+  border-left: 1.5px solid rgba(21, 128, 61, 0.25);
+}
+
+.ss-verdict-card.fake .ss-verdict-main,
+.ss-verdict-card.fake .ss-verdict-conf {
+  border-color: rgba(185, 28, 28, 0.25);
+}
+
+.ss-verdict-word {
+  font-size: 38px;
+  font-weight: 800;
+  letter-spacing: -1px;
+  line-height: 1.05;
+}
+
+.ss-verdict-main span {
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: #3f4b57;
+}
+
+.ss-verdict-conf {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding-left: 14px;
+  border-left: 1.5px solid rgba(21, 128, 61, 0.25);
+}
+
+.ss-verdict-conf span {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #111111;
+}
+
+.ss-verdict-conf strong {
+  font-size: 31px;
+  font-weight: 800;
+  letter-spacing: -0.8px;
+  line-height: 1.1;
+  color: #111111;
+}
+
+.ss-conf-bar {
+  display: block;
+  width: 100%;
+  min-width: 74px;
+  height: 4px;
+  margin-top: 3px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.1);
+  overflow: hidden;
+}
+
+.ss-conf-bar b {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: #16a34a;
+}
+
+.ss-verdict-card.fake .ss-conf-bar b {
+  background: #dc2626;
+}
+
+/* detected shoe / barcode boxes: light, under the verdict */
+.ss-detected-meta {
+  margin: 12px 0 4px;
+}
+
+.ss-meta-box {
+  border-radius: 12px;
+  background: #f8f9fb;
+}
+
+/* scan details */
+.ss-details-title {
+  margin: 18px 0 10px;
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.2px;
+  color: #111111;
+}
+
+.ss-checklist {
+  gap: 8px;
+}
+
+.ss-check-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 14px;
+  border: 1px solid #e5e7eb;
+  border-radius: 14px;
+  background: #ffffff;
+}
+
+.ss-check-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: #f1f3f5;
+  color: #111111;
+}
+
+.ss-check-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ss-check-text strong {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 800;
+  color: #111111;
+  line-height: 1.3;
+}
+
+.ss-check-text p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #5f6b7a;
+}
+
+.ss-check-item .ss-status-pass,
+.ss-check-item .ss-status-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  font-size: 13.5px;
+  font-weight: 800;
+}
+
+/* note */
+.ss-note {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 13px 15px;
+  border: 1px solid #e5e7eb;
+  border-radius: 14px;
+  background: #f5f6fa;
+  color: #5f6b7a;
+}
+
+.ss-note svg {
+  flex: 0 0 auto;
+}
+
+.ss-note p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ss-note strong {
+  color: #111111;
+}
+
+/* phones */
+@media (max-width: 520px) {
+  .ss-preview-photo img {
+    height: 180px;
+  }
+
+  .ss-verdict-card {
+    padding: 12px;
+  }
+
+  .ss-verdict-icon {
+    padding-right: 10px;
+  }
+
+  .ss-verdict-main {
+    padding: 0 10px;
+  }
+
+  .ss-verdict-word {
+    font-size: 30px;
+  }
+
+  .ss-verdict-main span {
+    font-size: 11.5px;
+  }
+
+  .ss-verdict-conf {
+    padding-left: 10px;
+  }
+
+  .ss-verdict-conf strong {
+    font-size: 25px;
+  }
+
+  .ss-check-item {
+    gap: 10px;
+    padding: 10px;
+  }
+
+  .ss-check-icon {
+    flex-basis: 38px;
+    width: 38px;
+    height: 38px;
+  }
+
+  .ss-check-item .ss-status-pass,
+  .ss-check-item .ss-status-flag {
+    flex-direction: column;
+    gap: 2px;
+    font-size: 11.5px;
+  }
+}

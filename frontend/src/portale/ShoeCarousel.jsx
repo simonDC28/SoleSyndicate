@@ -4,15 +4,22 @@ const TAU = Math.PI * 2;
 const SHOE_LEN = 1.9; // every model is scaled to this length so they all look the same size
 const SHOE_H = 0.9; // tallest silhouette, used to fit the camera
 // Look of the carousel: the selected (front) shoe is solid, side-on and in full colour.
-// Every OTHER shoe looks like a pale grey ghost behind it (grey, faded, turned part-way round).
+// Every OTHER shoe looks like the same pale grey ghost behind it (grey, faded, side-on).
 //   SIDE_TURN        how far a shoe turns as it travels round the ring
-//                    (0 = all stay side-on, 0.5 = turned part-way, like a carousel)
+//                    (0 = all stay side-on like the front one, 0.5 = turned part-way)
 //   BACK_OPACITY     how solid the furthest shoe is (1 = solid, lower = more faded)
 //   UNSELECTED_GRAY  how grey the non-selected shoes go (1 = black-and-white, 0 = keep colour)
+//   GHOST_LIGHT      brightness of the lightest part of a ghost (white parts of the shoe)
+//   GHOST_DEPTH      how much darker the darkest parts go, so a black sole and a white
+//                    upper keep some contrast but every ghost shares the SAME pale tone,
+//                    whatever the shoe's own colours (GHOST_LIGHT = GHOST_DEPTH = 1 gives the
+//                    old look, where a dark sole stays almost black)
 // The colour fades in as a shoe turns to the front.
-const SIDE_TURN = 0.5;
+const SIDE_TURN = 0;
 const BACK_OPACITY = 0.34;
 const UNSELECTED_GRAY = 1;
+const GHOST_LIGHT = 0.95;
+const GHOST_DEPTH = 0.5;
 // 360 turntable: the selected shoe slowly spins all the way round so you see every side.
 //   SPIN_SECONDS   seconds for one full turn
 //   SPIN_SELECTED  spin the shoe at the front
@@ -32,7 +39,8 @@ const defaultVisible = (stage) => getComputedStyle(stage).visibility !== 'hidden
  * so nothing blocks the intro. The poster photo stays until the first model is drawn and is
  * the fallback when WebGL is unavailable.
  *
- * shoes      [{ id, label, model, poster, envIntensity }]
+ * shoes      [{ id, label, name, model, poster, envIntensity }]  (label = short button text,
+ *            name = full name for the photo's alt text and screen readers)
  * active     index of the shoe in front (controlled)
  * onChange   (index) => void, called when the person drags or clicks to another shoe
  * radius     ring radius (shoe lengths are 1.9), bigger = neighbours further apart
@@ -202,7 +210,7 @@ export default function ShoeCarousel({
                 o.material.envMap = envTex; // per-shoe light strength (scene.environment is one value)
                 o.material.envMapIntensity = shoes[i].envIntensity ?? 1;
                 o.material.side = THREE.FrontSide;
-                // blend the final colour towards its grey (luminance) by `gray`
+                // blend the final colour towards the shared ghost grey by `gray`
                 o.material.onBeforeCompile = (shader) => {
                   shader.uniforms.uGray = gray;
                   shader.fragmentShader = shader.fragmentShader
@@ -211,10 +219,11 @@ export default function ShoeCarousel({
                       '#include <dithering_fragment>',
                       `#include <dithering_fragment>
                       float ssLum = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));
-                      gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(ssLum), uGray);`
+                      vec3 ssGhost = vec3(${GHOST_LIGHT.toFixed(3)} - ${GHOST_DEPTH.toFixed(3)} * (1.0 - ssLum));
+                      gl_FragColor.rgb = mix(gl_FragColor.rgb, ssGhost, uGray);`
                     );
                 };
-                o.material.customProgramCacheKey = () => 'solesyndicate-gray';
+                o.material.customProgramCacheKey = () => `solesyndicate-gray-${GHOST_LIGHT}-${GHOST_DEPTH}`;
                 mats.push(o.material);
               });
               const slot = new THREE.Group();
@@ -227,7 +236,17 @@ export default function ShoeCarousel({
               shadow.position.y = 0.004;
               slot.add(shadow);
               ring.add(slot);
-              slots[i] = { slot, holder, mats, gray, shadow, spin: 0, born: now(), phase: i * 1.7 };
+              slots[i] = {
+                slot,
+                holder,
+                mats,
+                gray,
+                shadow,
+                xray: Boolean(shoes[i].xray),
+                spin: 0,
+                born: now(),
+                phase: i * 1.7
+              };
               slot.userData.index = i;
             } catch (err) {
               console.warn(`3D shoe "${shoes[i].id}" failed to load.`, err);
@@ -348,8 +367,16 @@ export default function ShoeCarousel({
             for (const m of s.mats) {
               m.transparent = !solid;
               m.opacity = op;
-              // write depth even while faded, so the shoe does not look scratchy / see-through
-              m.depthWrite = true;
+              if (s.xray) {
+                // X-ray look for shoes whose model is a single outer skin: while faded, draw
+                // both sides of it and do not write depth, so the inside of the far wall
+                // shows through like the other shoes' inner layers.
+                m.side = solid ? THREE.FrontSide : THREE.DoubleSide;
+                m.depthWrite = solid;
+              } else {
+                // write depth even while faded, so the shoe does not look scratchy / see-through
+                m.depthWrite = true;
+              }
             }
             s.shadow.material.opacity = op;
             s.slot.visible = op > 0.01;
@@ -405,12 +432,12 @@ export default function ShoeCarousel({
       className={`pt-shoe3d ${ready ? 'is-3d' : ''} ${className}`}
       ref={stageRef}
     >
-      <img src={current.poster} alt={current.label} className="pt-shoe3d-poster" draggable="false" />
+      <img src={current.poster} alt={current.name ?? current.label} className="pt-shoe3d-poster" draggable="false" />
       <canvas
         ref={canvasRef}
         className="pt-shoe3d-canvas"
         role="img"
-        aria-label={`${current.label}, 3D model. Drag sideways to browse the other sneakers.`}
+        aria-label={`${current.name ?? current.label}, 3D model. Drag sideways to browse the other sneakers.`}
       />
     </div>
   );

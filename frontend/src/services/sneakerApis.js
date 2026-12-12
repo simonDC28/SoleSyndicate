@@ -69,11 +69,17 @@ export async function fetchSneakerDatabaseDrops(brand = '', limit = 40) {
   }
 }
 
-// 2. DUMMYJSON — Fetches ALL Shoes (Men's, Women's, and keyword search "shoes")
+// SoleSyndicate sells sneakers, so partner items that are not sneakers (heels, pumps,
+// slippers, sandals, boots, cleats...) are left out of the store.
+const NON_SNEAKER_RE =
+  /\b(cleats?|heels?|pumps?|slippers?|sandals?|flip[- ]?flops?|boots?|stilettos?|wedges?|loafers?|women'?s)\b/i;
+const isSneakerItem = (text) => !NON_SNEAKER_RE.test(String(text || ''));
+
+// 2. DUMMYJSON — Fetches men's shoes and a keyword search for "shoe" (the women's heels
+// category is skipped on purpose; see NON_SNEAKER_RE above)
 export async function fetchDummyJsonShoes() {
   const urls = [
     'https://dummyjson.com/products/category/mens-shoes?limit=0',
-    'https://dummyjson.com/products/category/womens-shoes?limit=0',
     'https://dummyjson.com/products/search?q=shoe&limit=0'
   ];
 
@@ -90,7 +96,13 @@ export async function fetchDummyJsonShoes() {
         if (seen.has(item.id)) return false;
         seen.add(item.id);
         return true;
-      });
+      })
+      // no women's category, heels, slippers, cleats...
+      .filter(
+        (item) =>
+          item.category !== 'womens-shoes' &&
+          isSneakerItem(`${item.title} ${(item.tags || []).join(' ')}`)
+      );
 
     return products.map((item) => {
       const discount = Math.round(item.discountPercentage || 0);
@@ -219,6 +231,15 @@ export async function fetchResaleMarketEstimate(sneakerQuery) {
 }
 
 // MASTER LOADER: Pulls ALL shoes across every connected source
+// Products we never show in the store (matched on "BRAND NAME", any capitals).
+// To hide another one, add a line with part of its name.
+const HIDDEN_PRODUCTS = [/sports sneakers off white\s*&\s*red/i];
+
+export function isHiddenProduct(item) {
+  const text = `${item?.brand || ''} ${item?.name || ''}`;
+  return HIDDEN_PRODUCTS.some((re) => re.test(text));
+}
+
 export async function loadAllExternalSneakers() {
   const [allDbDrops, dummyShoes, platziShoes] = await Promise.all([
     fetchSneakerDatabaseDrops('', 40),
@@ -226,5 +247,10 @@ export async function loadAllExternalSneakers() {
     fetchPlatziShoes(50)
   ]);
 
-  return [...allDbDrops, ...dummyShoes, ...platziShoes];
+  // Safety net for every source: keep sneakers only.
+  return [...allDbDrops, ...dummyShoes, ...platziShoes].filter(
+    (item) =>
+      isSneakerItem(`${item.name} ${item.subtitle || ''}`) &&
+      !isHiddenProduct(item)
+  );
 }

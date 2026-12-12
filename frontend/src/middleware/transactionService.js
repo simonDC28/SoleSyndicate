@@ -144,6 +144,8 @@ export async function placeOrder({
       brand: listing.brand || 'SoleSyndicate',
       image: listing.image || '',
       unit_price: Number(listing.price),
+      // Kept so the order card can show "You saved ..." for discounted listings.
+      original_price: Number(listing.originalPrice) || null,
     },
     p_shipping_address: shippingAddress,
     p_shipping_method: shippingMethod,

@@ -1,7 +1,37 @@
 import { useState, useRef, useEffect } from "react";
-import { CameraAi, Camera, Image } from "pulsoicon-react";
+import { createPortal } from "react-dom";
+import {
+  Barcode,
+  Camera,
+  CameraAi,
+  CircleCheck,
+  CircleX,
+  Image,
+  Info,
+  Needle,
+  QrCode,
+  Scan,
+  ScanSearch,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from "pulsoicon-react";
 import sneakersIcon from "../../assets/sneakers.gif";
+import priceTagIcon from "../../assets/price-tag-white.png";
 import "./AiShoeScanner.css";
+
+// Icon for each line of the scan details.
+function areaIcon(area) {
+  const a = String(area || "").toLowerCase();
+  const props = { size: 22 };
+  if (a.includes("photo authenticity")) return <Image {...props} />;
+  if (a.includes("silhouette")) return <ShieldCheck {...props} />;
+  if (a.includes("stitching")) return <Needle {...props} />;
+  if (a.includes("print") || a.includes("size tag")) return <QrCode {...props} />;
+  if (a.includes("match")) return <Barcode {...props} />;
+  if (a.includes("computer vision")) return <ScanSearch {...props} />;
+  return <Info {...props} />;
+}
 
 const GEMINI_API_KEY = (import.meta.env.VITE_GEMINI_API_KEY || "").trim();
 // 2.5 models are restricted for new API keys, so they go last.
@@ -903,11 +933,6 @@ export default function AiShoeScanner() {
     };
   }, [scanning]);
 
-  const switchCamera = () => {
-    const newMode = facingMode === "environment" ? "user" : "environment";
-    startCamera(newMode, activeSlot);
-  };
-
   const runFinalVerification = async (imgShoe, imgBarcode) => {
     if (!imgShoe || !imgBarcode) return;
 
@@ -1049,7 +1074,9 @@ export default function AiShoeScanner() {
         <CameraAi solid color="#111111" size={24} />
       </button>
 
-      {isOpen && (
+      {/* Drawn on document.body: inside the header (which slides and is transformed) a
+          "fixed" window only covered a strip of the screen, not the whole page. */}
+      {isOpen && createPortal(
         <div
           className="ss-scan-backdrop"
           onMouseDown={(e) => {
@@ -1068,16 +1095,20 @@ export default function AiShoeScanner() {
           >
             <div className="ss-scan-header">
               <div className="ss-scan-title-group">
-                <span className="ss-scan-badge-ai">AI LEGIT SCAN</span>
+                <span className="ss-scan-badge-ai">
+                  <Sparkles solid size={14} />
+                  AI SHOE SCAN
+                </span>
                 <h3>Shoe&apos;s &amp; Barcode</h3>
               </div>
 
               <button
                 type="button"
                 className="ss-scan-close"
+                aria-label="Close"
                 onClick={closeScanner}
               >
-                ✕
+                <X size={16} />
               </button>
             </div>
 
@@ -1168,14 +1199,6 @@ export default function AiShoeScanner() {
                 <div className="ss-camera-controls">
                   <button
                     type="button"
-                    className="ss-camera-switch"
-                    onClick={switchCamera}
-                  >
-                    🔄 Switch
-                  </button>
-
-                  <button
-                    type="button"
                     className="ss-capture-btn"
                     onClick={capturePhoto}
                   >
@@ -1192,95 +1215,42 @@ export default function AiShoeScanner() {
                 </div>
               </div>
             ) : shoeImage && barcodeImage ? (
-              <div className="ss-preview-wrap">
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "1fr 1fr",
-                    gap: "12px",
-                    padding: "16px 10px 10px",
-                  }}
-                >
-                  <div style={{ position: "relative" }}>
-                    <img
-                      src={shoeImage.previewUrl}
-                      alt="Step 1 Shoe"
-                      style={{
-                        width: "100%",
-                        height: "210px",
-                        objectFit: "cover",
-                        borderRadius: "10px",
-                        display: "block",
-                      }}
-                    />
+              <div className="ss-preview-grid">
+                <div className="ss-preview-pair">
+                  <div className="ss-preview-photo">
+                    <img src={shoeImage.previewUrl} alt="Step 1 Shoe" />
                     {result?.shoeBoxes && (
                       <BoundingBoxOverlay boxes={result.shoeBoxes} />
                     )}
-                    <span
-                      style={{
-                        position: "absolute",
-                        bottom: "8px",
-                        left: "8px",
-                        background: "rgba(0,0,0,0.75)",
-                        color: "#fff",
-                        fontSize: "10px",
-                        fontWeight: 700,
-                        padding: "3px 8px",
-                        borderRadius: "999px",
-                        zIndex: 5,
-                      }}
-                    >
-                      1. SHOE
+                    <span className="ss-photo-label">
+                      <Camera size={14} />
+                      1. Shoe
                     </span>
                   </div>
 
-                  <div style={{ position: "relative" }}>
-                    <img
-                      src={barcodeImage.previewUrl}
-                      alt="Step 2 Barcode"
-                      style={{
-                        width: "100%",
-                        height: "210px",
-                        objectFit: "cover",
-                        borderRadius: "10px",
-                        display: "block",
-                      }}
-                    />
+                  <div className="ss-preview-photo">
+                    <img src={barcodeImage.previewUrl} alt="Step 2 Barcode" />
                     {result?.barcodeBoxes && (
                       <BoundingBoxOverlay boxes={result.barcodeBoxes} />
                     )}
-                    <span
-                      style={{
-                        position: "absolute",
-                        bottom: "8px",
-                        left: "8px",
-                        background: "rgba(0,0,0,0.75)",
-                        color: "#fff",
-                        fontSize: "10px",
-                        fontWeight: 700,
-                        padding: "3px 8px",
-                        borderRadius: "999px",
-                        zIndex: 5,
-                      }}
-                    >
-                      2. BARCODE
+                    <span className="ss-photo-label">
+                      <Barcode size={14} />
+                      2. Barcode
                     </span>
+                    {!scanning && (
+                      <button
+                        type="button"
+                        className="ss-change-photo-btn"
+                        onClick={resetAll}
+                      >
+                        <Scan size={14} />
+                        Scan Another Pair
+                      </button>
+                    )}
                   </div>
                 </div>
 
                 {scanning && <div className="ss-scan-laser" />}
-
-                {!scanning && (
-                  <div className="ss-photo-actions">
-                    <button
-                      type="button"
-                      className="ss-change-photo-btn"
-                      onClick={resetAll}
-                    >
-                      🔄 Scan Another Pair
-                    </button>
-                  </div>
-                )}
               </div>
             ) : shoeImage && !barcodeImage ? (
               <div className="ss-dropzone">
@@ -1326,7 +1296,9 @@ export default function AiShoeScanner() {
                   </button>
                 </div>
 
-                <div className="ss-dropzone-icon">🏷️</div>
+                <div className="ss-dropzone-icon">
+                  <img src={priceTagIcon} alt="" className="ss-dropzone-icon-img" />
+                </div>
 
                 <div className="ss-dropzone-title">
                   Step 2: Scan the Barcode / Size Tag
@@ -1424,7 +1396,7 @@ export default function AiShoeScanner() {
 
             {error && <div className="ss-scanner-error">{error}</div>}
 
-            {shoeImage && barcodeImage && (
+            {shoeImage && barcodeImage && (!result || scanning) && (
               <button
                 type="button"
                 className="ss-run-scan-btn"
@@ -1474,14 +1446,40 @@ export default function AiShoeScanner() {
 
             {shoeImage && barcodeImage && result && (
               <div className="ss-scan-result">
-                <div className={`ss-verdict-banner ${verdictClass}`}>
-                  <span className="ss-verdict-label">
-                    {isReal ? "✓ REAL" : "✕ FAKE"}
-                  </span>
+                <div className={`ss-verdict-card ${verdictClass}`}>
+                  <div className="ss-verdict-icon">
+                    {isReal ? (
+                      <ShieldCheck solid size={54} />
+                    ) : (
+                      <CircleX solid size={54} />
+                    )}
+                  </div>
 
-                  <span className="ss-confidence-pill">
-                    {result.confidence}% Confidence
-                  </span>
+                  <div className="ss-verdict-main">
+                    <strong className="ss-verdict-word">
+                      {isReal ? "Real" : "Fake"}
+                    </strong>
+                    <span>
+                      {isReal
+                        ? "This sneaker appears to be authentic."
+                        : "This sneaker may not be authentic."}
+                    </span>
+                  </div>
+
+                  <div className="ss-verdict-conf">
+                    <span>Confidence</span>
+                    <strong>{result.confidence}%</strong>
+                    <i className="ss-conf-bar">
+                      <b
+                        style={{
+                          width: `${Math.max(
+                            0,
+                            Math.min(100, Number(result.confidence) || 0)
+                          )}%`,
+                        }}
+                      />
+                    </i>
+                  </div>
                 </div>
 
                 <div className="ss-detected-meta">
@@ -1501,38 +1499,46 @@ export default function AiShoeScanner() {
                   </div>
                 </div>
 
+                <h4 className="ss-details-title">Scan Details</h4>
                 <div className="ss-checklist">
                   {result.checks?.map((item, idx) => (
                     <div className="ss-check-item" key={idx}>
-                      <div className="ss-check-item-head">
-                        <span>{item.area}</span>
+                      <span className="ss-check-icon">{areaIcon(item.area)}</span>
 
-                        <span
-                          className={
-                            item.passed ? "ss-status-pass" : "ss-status-flag"
-                          }
-                        >
-                          {item.passed ? "✓ Passed" : "✕ Flagged"}
-                        </span>
+                      <div className="ss-check-text">
+                        <strong>{item.area}</strong>
+                        <p>{item.detail}</p>
                       </div>
 
-                      <p>{item.detail}</p>
+                      <span
+                        className={
+                          item.passed ? "ss-status-pass" : "ss-status-flag"
+                        }
+                      >
+                        {item.passed ? (
+                          <CircleCheck solid size={20} />
+                        ) : (
+                          <CircleX solid size={20} />
+                        )}
+                        {item.passed ? "Passed" : "Flagged"}
+                      </span>
                     </div>
                   ))}
                 </div>
               </div>
             )}
 
-            <div
-              className="ss-demo-note"
-              style={{ marginTop: "12px", textAlign: "center" }}
-            >
-              Disclaimer: This AI Legit Scan is not 100% accurate—some shoes,
-              barcodes, or details may not be recognized or could be misread.
-              Always double-check before buying.
+            <div className="ss-note">
+              <Info size={22} />
+              <p>
+                <strong>Note:</strong> This scan is an AI analysis and may not be
+                100% accurate. For complete assurance, always purchase from
+                trusted sellers.
+              </p>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </>
   );

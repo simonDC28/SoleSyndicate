@@ -351,8 +351,11 @@ html[data-locked] {
   top: calc(406 * var(--u));
   transform: translateY(-50%);
 }
+/* the big SOLESYNDICATE behind the sneakers: clearly readable, still behind the shoe.
+   Change the number to tune it: 0.1 = barely there (the old look), 0.35 = soft, 0.5 = clear,
+   0.65 = bold. */
 .pt-ready-wordmark .pt-wordmark-svg {
-  opacity: 0.1;
+  opacity: var(--pt-wordmark-opacity, 0.5);
 }
 .pt-ready-card {
   /* fills the whole screen: the 3D stage inside it has no edges to cut a sneaker off */
@@ -1116,4 +1119,83 @@ html[data-gated] body {
   box-shadow: none;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
+}
+/* ---------- header actions pill: compact size ----------
+   Change --hd-ctrl / --hd-icon to resize the whole pill. */
+.pt-header {
+  --hd-ctrl: 34px;
+  --hd-icon: 19px;
+  --hd-badge: 16px;
+}
+.pt-header .header-pills {
+  padding: 3px 6px;
+}
+.pt-header .header-actions {
+  gap: 6px;
+}
+.pt-header .ss-scanner-trigger,
+.pt-header .sell-pill-btn,
+.pt-header .saved-pill-btn,
+.pt-header .inbox-pill-btn,
+.pt-header .bag-pill-btn,
+.pt-header .header-search-btn {
+  width: var(--hd-ctrl);
+  height: var(--hd-ctrl);
+}
+.pt-header .header-pills svg {
+  width: var(--hd-icon);
+  height: var(--hd-icon);
+}
+.pt-header .inbox-pill-count,
+.pt-header .saved-pill-count,
+.pt-header .bag-pill-count {
+  top: 0;
+  right: -2px;
+  min-width: var(--hd-badge);
+  height: var(--hd-badge);
+  padding: 0 4px;
+  font-size: 10px;
+}
+.pt-header .header-search,
+.pt-header.is-authed .header-search {
+  height: var(--hd-ctrl);
+}
+.pt-header.is-authed .header-search {
+  width: var(--hd-ctrl);
+  margin-right: 6px;
+}
+.pt-header .header-search-form {
+  width: var(--hd-ctrl);
+  height: var(--hd-ctrl);
+}
+.pt-header .header-search-form.open {
+  width: min(300px, 70vw);
+}
+.pt-header .header-search-form input {
+  height: var(--hd-ctrl);
+  font-size: 13px;
+}
+.pt-header.is-authed .header-actions {
+  margin-right: 6px;
+}
+.pt-header .auth-header-btn,
+.pt-header .auth-user-pill {
+  height: var(--hd-ctrl);
+  min-width: 46px;
+  padding: 0 11px;
+  gap: 6px;
+  border-width: 1.5px;
+}
+.pt-header .auth-user-pill {
+  padding: 0 11px 0 4px;
+}
+.pt-header .auth-user-pill-avatar,
+.pt-header .auth-user-pill-initials {
+  width: 24px;
+  height: 24px;
+  font-size: 10px;
+}
+.pt-header .auth-verified-dot {
+  width: 7px;
+  height: 7px;
 }
