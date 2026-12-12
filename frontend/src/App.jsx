@@ -1964,16 +1964,15 @@ function AuthModal({
             </p>
 
             <div className="google-onboard-card auth-glass-card">
-              {pendingGoogleProfile.avatar ? (
-                <img
-                  src={pendingGoogleProfile.avatar}
-                  alt={pendingGoogleProfile.name}
-                />
-              ) : (
-                <div className="seller-mini-initials">
-                  {getInitials(pendingGoogleProfile.name)}
-                </div>
-              )}
+              <ProfileImage
+                src={pendingGoogleProfile.avatar}
+                alt={pendingGoogleProfile.name}
+                fallback={
+                  <div className="seller-mini-initials">
+                    {getInitials(pendingGoogleProfile.name)}
+                  </div>
+                }
+              />
               <div>
                 <div className="google-onboard-email">
                   {pendingGoogleProfile.email}
@@ -2474,6 +2473,25 @@ const HUB_ICONS = {
   close: <path d="M6 6l12 12M18 6L6 18" />
 };
 
+// A profile picture that falls back to the no-photo look when its link is broken or
+// blocked (otherwise the browser shows the person's name as text inside the circle).
+function ProfileImage({ src, alt, className, fallback }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+  if (!src || failed) return fallback;
+  return (
+    <img
+      src={src}
+      alt={alt}
+      className={className}
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
 function HubIcon({ name }) {
   if (name === 'avatar') {
     // grey person silhouette, shown when there is no profile photo
@@ -2674,11 +2692,11 @@ function AccountHubModal({
             </button>
 
             <div className="ah-avatar">
-              {user.avatar ? (
-                <img src={user.avatar} alt={user.name} />
-              ) : (
-                <HubIcon name="avatar" />
-              )}
+              <ProfileImage
+                src={user.avatar}
+                alt={user.name}
+                fallback={<HubIcon name="avatar" />}
+              />
             </div>
 
             <div className="ah-identity">
@@ -6168,17 +6186,16 @@ export default function App() {
               aria-label={`Account: ${currentUser.name}`}
               title={`Signed in as ${currentUser.email}`}
             >
-              {currentUser.avatar ? (
-                <img
-                  src={currentUser.avatar}
-                  alt={currentUser.name}
-                  className="auth-user-pill-avatar"
-                />
-              ) : (
-                <span className="auth-user-pill-initials">
-                  {getInitials(currentUser.name)}
-                </span>
-              )}
+              <ProfileImage
+                src={currentUser.avatar}
+                alt={currentUser.name}
+                className="auth-user-pill-avatar"
+                fallback={
+                  <span className="auth-user-pill-initials">
+                    {getInitials(currentUser.name)}
+                  </span>
+                }
+              />
               {currentUser.emailVerified && (
                 <span className="auth-verified-dot" />
               )}
@@ -6494,17 +6511,16 @@ export default function App() {
                 {activeSeller ? (
                   <>
                     <div className="seller-view-who">
-                      {activeSeller.avatar ? (
-                        <img
-                          src={activeSeller.avatar}
-                          alt={activeSeller.name}
-                          className="seller-mini-avatar"
-                        />
-                      ) : (
-                        <span className="seller-mini-initials">
-                          {getInitials(activeSeller.name)}
-                        </span>
-                      )}
+                      <ProfileImage
+                        src={activeSeller.avatar}
+                        alt={activeSeller.name}
+                        className="seller-mini-avatar"
+                        fallback={
+                          <span className="seller-mini-initials">
+                            {getInitials(activeSeller.name)}
+                          </span>
+                        }
+                      />
                       <div className="seller-view-text">
                         <strong>Showing only {activeSeller.name}</strong>
                         <span>
@@ -6776,17 +6792,16 @@ export default function App() {
                               className="card-seller-strip"
                               onClick={() => openQuickView(product)}
                             >
-                              {seller.avatar ? (
-                                <img
-                                  src={seller.avatar}
-                                  alt={seller.name}
-                                  className="seller-mini-avatar"
-                                />
-                              ) : (
-                                <span className="seller-mini-initials">
-                                  {getInitials(seller.name)}
-                                </span>
-                              )}
+                              <ProfileImage
+                                src={seller.avatar}
+                                alt={seller.name}
+                                className="seller-mini-avatar"
+                                fallback={
+                                  <span className="seller-mini-initials">
+                                    {getInitials(seller.name)}
+                                  </span>
+                                }
+                              />
                               <div className="seller-mini-info">
                                 <button
                                   type="button"
@@ -8371,17 +8386,16 @@ export default function App() {
                 );
                 return (
                   <div className="qv-seller-card">
-                    {qvSeller.avatar ? (
-                      <img
-                        src={qvSeller.avatar}
-                        alt={qvSeller.name}
-                        className="qv-seller-avatar"
-                      />
-                    ) : (
-                      <div className="qv-seller-initials">
-                        {getInitials(qvSeller.name)}
-                      </div>
-                    )}
+                    <ProfileImage
+                      src={qvSeller.avatar}
+                      alt={qvSeller.name}
+                      className="qv-seller-avatar"
+                      fallback={
+                        <div className="qv-seller-initials">
+                          {getInitials(qvSeller.name)}
+                        </div>
+                      }
+                    />
 
                     <div className="qv-seller-details">
                       <div className="qv-seller-top">
