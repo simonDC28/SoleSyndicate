@@ -1,26 +1,12 @@
 import { DEFAULT_SHOE_PREVIEW } from '../data/storeData';
-
-const RAPIDAPI_KEY = (import.meta.env.VITE_RAPIDAPI_KEY || '').trim();
-const RAPIDAPI_HOST =
-  (import.meta.env.VITE_RAPIDAPI_HOST || '').trim() ||
-  'the-sneaker-database.p.rapidapi.com';
-const APIFY_TOKEN = (import.meta.env.VITE_APIFY_TOKEN || '').trim();
+import { apiRequest } from './api';
 
 // 1. THE SNEAKER DATABASE (RapidAPI) — Fetches ALL brands/shoes if brand is omitted
 export async function fetchSneakerDatabaseDrops(brand = '', limit = 40) {
-  if (!RAPIDAPI_KEY) return [];
-
   try {
+    // The SoleSyndicate backend holds the RapidAPI key and caches the catalog.
     const brandParam = brand ? `&brand=${encodeURIComponent(brand)}` : '';
-    const url = `https://${RAPIDAPI_HOST}/sneakers?limit=${limit}${brandParam}`;
-    const res = await fetch(url, {
-      headers: {
-        'X-RapidAPI-Key': RAPIDAPI_KEY,
-        'X-RapidAPI-Host': RAPIDAPI_HOST
-      }
-    });
-    if (!res.ok) throw new Error(`SneakerDB HTTP ${res.status}`);
-    const data = await res.json();
+    const data = await apiRequest(`/api/sneakers?limit=${limit}${brandParam}`);
 
     return (data.results || [])
       .filter((item) => item.image?.original || item.image?.small)
@@ -198,33 +184,15 @@ export async function fetchPlatziShoes(limit = 50) {
 
 // 4. STOCKX / GOAT RESALE ESTIMATOR (Apify Free Credits)
 export async function fetchResaleMarketEstimate(sneakerQuery) {
-  if (!APIFY_TOKEN || !sneakerQuery?.trim()) return null;
+  if (!sneakerQuery?.trim()) return null;
 
   try {
-    const res = await fetch(
-      `https://api.apify.com/v2/acts/pintostudio~stockx-product-scraper/run-sync-get-dataset-items?token=${APIFY_TOKEN}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          searchQuery: sneakerQuery.trim(),
-          maxItems: 1
-        })
-      }
+    // The backend holds the Apify token and caches each search for 30 minutes.
+    const data = await apiRequest(
+      `/api/resale?q=${encodeURIComponent(sneakerQuery.trim())}`,
+      { timeoutMs: 60000 }
     );
-    if (!res.ok) return null;
-    const results = await res.json();
-    const top = results?.[0];
-    if (!top) return null;
-
-    return {
-      title: top.title || sneakerQuery,
-      sku: top.styleId || '',
-      lowestAsk: top.market?.lowestAsk || top.price || null,
-      highestBid: top.market?.highestBid || null,
-      lastSale: top.market?.lastSale || null,
-      image: top.media?.imageUrl || ''
-    };
+    return data?.estimate || null;
   } catch {
     return null;
   }

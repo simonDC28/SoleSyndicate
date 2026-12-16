@@ -19,6 +19,7 @@ import {
 import sneakersIcon from "../../assets/sneakers.gif";
 import priceTagIcon from "../../assets/price-tag-white.png";
 import "./AiShoeScanner.css";
+import { API_BASE, apiRequest } from "../../services/api";
 
 // Icon for each line of the scan details.
 function areaIcon(area) {
@@ -33,24 +34,9 @@ function areaIcon(area) {
   return <Info {...props} />;
 }
 
-const GEMINI_API_KEY = (import.meta.env.VITE_GEMINI_API_KEY || "").trim();
-// 2.5 models are restricted for new API keys, so they go last.
-const GEMINI_MODELS = [
-  "gemini-3.8-flash",
-  "gemini-3.5-flash-lite",
-  "gemini-3.6-flash",
-  "gemini-2.5-flash",
-];
-
-const ROBOFLOW_API_KEY = (import.meta.env.VITE_ROBOFLOW_API_KEY || "").trim();
-const RAW_ROBOFLOW_MODEL = (
-  import.meta.env.VITE_ROBOFLOW_MODEL ||
-  import.meta.env.VITE_ROBOFLOW_MODEL_ID ||
-  "original-or-fake-shoes-computer-vision-model/1"
-).trim();
-const ROBOFLOW_MODEL_ID = RAW_ROBOFLOW_MODEL.includes("/")
-  ? RAW_ROBOFLOW_MODEL
-  : `${RAW_ROBOFLOW_MODEL}/1`;
+// The Gemini and Roboflow keys live in backend/.env. This page only sends photos to the
+// SoleSyndicate server (see services/api.js), which adds the keys and calls the AI services.
+const AI_SERVER_READY = Boolean(API_BASE);
 
 const ROBOFLOW_CONFIDENCE_THRESHOLD = 85;
 
@@ -158,7 +144,7 @@ function mapBoxesToCoverVideo(boxes, videoEl) {
 }
 
 async function detectWithRoboflow(base64, forceLabel = null) {
-  if (!ROBOFLOW_API_KEY || !ROBOFLOW_MODEL_ID) {
+  if (!AI_SERVER_READY) {
     return {
       detected: false,
       confident: false,
@@ -170,29 +156,11 @@ async function detectWithRoboflow(base64, forceLabel = null) {
   }
 
   try {
-    const response = await fetch(
-      `https://detect.roboflow.com/${ROBOFLOW_MODEL_ID}?api_key=${ROBOFLOW_API_KEY}&confidence=30`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
-        body: base64,
-      }
-    );
-
-    if (!response.ok) {
-      return {
-        detected: false,
-        confident: false,
-        verdict: "FAKE",
-        confidence: 0,
-        detail: "",
-        boxes: [],
-      };
-    }
-
-    const data = await response.json();
+    const data = await apiRequest("/api/ai/roboflow", {
+      method: "POST",
+      body: { image: base64, confidence: 30 },
+      timeoutMs: 30000,
+    });
     const predictions = Array.isArray(data.predictions) ? data.predictions : [];
     const imgW = data.image?.width || 1000;
     const imgH = data.image?.height || 1000;
@@ -264,73 +232,13 @@ async function detectWithRoboflow(base64, forceLabel = null) {
 }
 
 async function callGeminiVisionWithFallback(parts) {
-  let firstError = null;
-
-  for (const modelName of GEMINI_MODELS) {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${GEMINI_API_KEY}`;
-
-    let response;
-    let data;
-    const abort = new AbortController();
-    const stuckTimer = setTimeout(() => abort.abort(), 25000);
-    try {
-      response = await fetch(endpoint, {
-        signal: abort.signal,
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          contents: [{ parts }],
-          generationConfig: {
-            responseMimeType: "application/json",
-            temperature: 0.1,
-          },
-        }),
-      });
-      data = await response.json();
-    } catch (netErr) {
-      if (!firstError) firstError = netErr;
-      continue;
-    } finally {
-      clearTimeout(stuckTimer);
-    }
-
-    if (response.ok) {
-      const rawText = (data.candidates?.[0]?.content?.parts || [])
-        .filter((part) => part.text && !part.thought)
-        .map((part) => part.text)
-        .join("");
-      const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-      if (!jsonMatch) {
-        if (!firstError) {
-          firstError = new Error(
-            "Gemini returned an empty response. Please try again."
-          );
-        }
-        continue;
-      }
-      try {
-        return JSON.parse(jsonMatch[0]);
-      } catch (parseErr) {
-        if (!firstError) firstError = parseErr;
-        continue;
-      }
-    }
-
-    const modelError = new Error(
-      data?.error?.message || `Failed to analyze image with ${modelName}.`
-    );
-    if (!firstError) firstError = modelError;
-
-    // Bad API key can't be fixed by another model; everything else falls through.
-    if (response.status === 401) {
-      throw firstError;
-    }
-    continue;
-  }
-
-  throw firstError || new Error("Unable to connect to Gemini Vision API.");
+  // The backend tries each Gemini model in turn and returns the parsed JSON answer.
+  const data = await apiRequest("/api/ai/gemini", {
+    method: "POST",
+    body: { parts, temperature: 0.1 },
+    timeoutMs: 55000,
+  });
+  return data.result;
 }
 
 async function detectLiveBoxInFrame(base64, targetType) {
@@ -341,7 +249,7 @@ async function detectLiveBoxInFrame(base64, targetType) {
     }
   }
 
-  if (!GEMINI_API_KEY) return [];
+  if (!AI_SERVER_READY) return [];
 
   const prompt =
     targetType === "shoe"
@@ -445,28 +353,28 @@ async function analyzeShoeAndBarcodeFinal({
   let roboflowResult = null;
   let roboflowUsable = false;
 
-  if (!GEMINI_API_KEY) {
+  if (!AI_SERVER_READY) {
     roboflowResult = await roboflowPromise;
     roboflowUsable = Boolean(roboflowResult?.detected);
   }
 
-  if (!GEMINI_API_KEY && !roboflowUsable) {
+  if (!AI_SERVER_READY && !roboflowUsable) {
     await new Promise((r) => setTimeout(r, 600));
 
     return {
-      verdict: "UNVERIFIED",
+      verdict: "FAKE",
       confidence: 0,
-      detectedModel: "Not identified",
+      detectedModel: "Unknown Sneaker",
       extractedBarcodeOrSku: "Not analyzed",
       tagBrand: "",
       shoeBoxes: [],
       barcodeBoxes: [],
       checks: [
         {
-          area: "Visual Analysis",
+          area: "API Configuration Required",
           passed: false,
           detail:
-            "Automatic verification is unavailable. This item has not been marked authentic or counterfeit.",
+            "Start the backend (npm run dev inside the backend folder) and add GEMINI_API_KEY and ROBOFLOW_API_KEY to backend/.env.",
         },
       ],
     };
@@ -523,7 +431,7 @@ Return ONLY valid JSON:
 
   let gemini = null;
   let geminiError = null;
-  const geminiTask = GEMINI_API_KEY
+  const geminiTask = AI_SERVER_READY
     ? callGeminiVisionWithFallback(parts)
         .then((r) => {
           gemini = r;
@@ -1060,8 +968,7 @@ export default function AiShoeScanner() {
   };
 
   const isReal = result?.verdict === "REAL";
-  const isUnverified = result?.verdict === "UNVERIFIED";
-  const verdictClass = isReal ? "authentic" : isUnverified ? "inconclusive" : "fake";
+  const verdictClass = isReal ? "authentic" : "fake";
 
   return (
     <>
@@ -1451,21 +1358,18 @@ export default function AiShoeScanner() {
                   <div className="ss-verdict-icon">
                     {isReal ? (
                       <ShieldCheck solid size={54} />
-                    ) : isUnverified ? (
-                      <Info size={54} />
                     ) : (
                       <CircleX solid size={54} />
                     )}
                   </div>
+
                   <div className="ss-verdict-main">
-                    <span className="ss-verdict-label">
-                      {isReal ? "✓ REAL" : isUnverified ? "? UNVERIFIED" : "✕ FAKE"}
-                    </span>
+                    <strong className="ss-verdict-word">
+                      {isReal ? "Real" : "Fake"}
+                    </strong>
                     <span>
                       {isReal
                         ? "This sneaker appears to be authentic."
-                        : isUnverified
-                        ? "The scan could not verify this sneaker."
                         : "This sneaker may not be authentic."}
                     </span>
                   </div>

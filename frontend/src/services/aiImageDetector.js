@@ -1,10 +1,9 @@
-const GEMINI_API_KEY = (import.meta.env.VITE_GEMINI_API_KEY || "").trim();
-// Current Gemini API model IDs (checked against ai.google.dev deprecations page, Dec 2026).
-const GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash"];
+import { geminiVision } from "./api";
+
+// The Gemini key and the model list now live in backend/ (GEMINI_API_KEY, GEMINI_MODELS).
 const TM_MODEL_URL = (import.meta.env.VITE_TEACHABLE_MACHINE_URL || "").trim();
 
 const TM_TIMEOUT_MS = 15000;
-const GEMINI_TIMEOUT_MS = 15000;
 const SCAN_TOTAL_TIMEOUT_MS = 30000;
 
 // Never let a slow or blocked network leave the form stuck on "Scanning...".
@@ -123,16 +122,17 @@ async function imageSrcToInlineData(imageSrc) {
 }
 
 async function runGeminiAiPhotoCheck(imageSrc, tmResult, signal) {
-  if (!GEMINI_API_KEY) {
+  let inlineData;
+  try {
+    inlineData = await imageSrcToInlineData(imageSrc);
+  } catch {
     return {
       available: false,
       isAiGenerated: tmResult.isAiGenerated,
       confidence: tmResult.confidence,
-      reason: "VITE_GEMINI_API_KEY is missing in frontend/.env.",
+      reason: "The photo could not be read for the Gemini Vision check.",
     };
   }
-
-  const inlineData = await imageSrcToInlineData(imageSrc);
   const prompt = `You are a strict AI image forensics detector for a sneaker marketplace.
 Examine this image carefully to decide whether it is:
 1) A REAL unedited photograph of a physical, real-world shoe/sneaker, OR
@@ -150,68 +150,29 @@ Return ONLY valid JSON:
   "reason": "One clear sentence explaining why this image is AI-generated or a real camera photo."
 }`;
 
-  let lastError = "Unable to connect to Gemini Vision.";
+  try {
+    // The backend adds the Gemini key and tries each model until one answers.
+    const parsed = await geminiVision([{ text: prompt }, { inlineData }], {
+      signal,
+      temperature: 0.1,
+    });
 
-  for (const modelName of GEMINI_MODELS) {
-    if (signal?.aborted) break;
-    try {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${GEMINI_API_KEY}`;
-
-      const controller = new AbortController();
-      const abortTimer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
-      // Stop the request right away if the photo was removed.
-      signal?.addEventListener("abort", () => controller.abort(), { once: true });
-      const response = await fetch(endpoint, {
-        signal: controller.signal,
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }, { inlineData }] }],
-          generationConfig: {
-            responseMimeType: "application/json",
-            temperature: 0.1,
-          },
-        }),
-      });
-
-      clearTimeout(abortTimer);
-      const data = await response.json();
-
-      if (!response.ok) {
-        lastError = data.error?.message || `Gemini API ${response.status}`;
-        continue;
-      }
-
-      const rawText = (data.candidates?.[0]?.content?.parts || [])
-        .filter((p) => p.text && !p.thought)
-        .map((p) => p.text)
-        .join("");
-
-      const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-      if (!jsonMatch) {
-        lastError = "Gemini returned an empty or non-JSON response.";
-        continue;
-      }
-      const parsed = JSON.parse(jsonMatch[0]);
-
-      return {
-        available: true,
-        isAiGenerated: Boolean(parsed.isAiGenerated),
-        confidence: Number(parsed.confidence) || 90,
-        reason: parsed.reason || "Gemini Vision forensic scan complete.",
-      };
-    } catch (err) {
-      lastError =
-        err.name === "AbortError" ? "Gemini took too long to answer" : err.message || "Network error";
-    }
+    return {
+      available: true,
+      isAiGenerated: Boolean(parsed.isAiGenerated),
+      confidence: Number(parsed.confidence) || 90,
+      reason: parsed.reason || "Gemini Vision forensic scan complete.",
+    };
+  } catch (err) {
+    const lastError =
+      err.name === "AbortError" ? "Gemini took too long to answer" : err.message || "Network error";
+    return {
+      available: false,
+      isAiGenerated: tmResult.isAiGenerated,
+      confidence: tmResult.confidence,
+      reason: `Gemini Vision check failed (${lastError}).`,
+    };
   }
-
-  return {
-    available: false,
-    isAiGenerated: tmResult.isAiGenerated,
-    confidence: tmResult.confidence,
-    reason: `Gemini Vision check failed (${lastError}).`,
-  };
 }
 
 export async function verifyListingPhotoAuthenticity(imageSrc, { signal } = {}) {

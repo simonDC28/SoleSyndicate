@@ -6,31 +6,31 @@ This is a folder-organization pass over the uploaded React/Vite project. Existin
 
 ```text
 SoleSyndicate/
-├── frontend/
-│   ├── public/                  # Static public files and icons
+├── frontend/                    # The website (React + Vite)
+│   ├── public/                  # Static files, icons, security headers (_headers)
 │   ├── src/
-│   │   ├── assets/              # Images and imported assets
-│   │   ├── components/
-│   │   │   └── scanner/         # AI sneaker scanner component + styles
-│   │   ├── data/
-│   │   │   └── storeData.js     # Hero slides, shoe catalog, collections,
-│   │   │                        # reviews, categories, and size options
+│   │   ├── assets/              # Images and 3D models
+│   │   ├── components/          # Admin dashboard, AI scanner, checkout, orders, modals
+│   │   ├── data/storeData.js    # Built-in shoes, categories, brands
 │   │   ├── middleware/          # Layer between the React app and Supabase
-│   │   │   ├── supabaseClient.js# Supabase authentication, listings,
-│   │   │   │                    # messaging, and account data functions
-│   │   │   └── transactionService.js # Orders and payment status changes
-│   │   ├── services/            # External APIs and helpers (Cloudinary, AI scan, ...)
-│   │   ├── styles/
-│   │   │   ├── App.css          # Main storefront styles
-│   │   │   └── index.css        # Global styles
-│   │   ├── App.jsx              # Main app state and page composition
-│   │   └── main.jsx             # React entry point
-│   ├── .env.example             # Environment variable names (no secrets)
-│   ├── index.html
-│   ├── package.json
-│   └── vite.config.js
+│   │   ├── portale/             # Animated intro and hero
+│   │   ├── services/            # Backend API client, Cloudinary, AI helpers
+│   │   ├── styles/              # App.css and index.css
+│   │   ├── App.jsx              # Main store
+│   │   └── main.jsx             # Entry point (store, or /admin)
+│   ├── .env.example             # Public settings (no secrets)
+│   ├── DESIGN.md                # Design rules
+│   └── vercel.json              # Security headers for Vercel
+├── backend/                     # Express server that holds the secret API keys
+│   ├── src/                     # routes, services, validation middleware
+│   ├── tests/                   # unit and integration tests
+│   └── .env.example             # Server settings and key names (no secrets)
 ├── supabase/
-│   └── migrations/              # Supabase SQL migrations
+│   ├── migrations/              # SQL, run in order in the Supabase SQL Editor
+│   └── security-check.sql       # Read-only security report
+├── docs/                        # Performance analysis, SECURITY.md
+├── tests/performance/           # k6 script, test plan and results
+├── performance-testing/         # Performance test plan, report and evidence
 └── README.md
 ```
 
@@ -38,20 +38,20 @@ SoleSyndicate/
 
 1. Open a terminal in `frontend`.
 2. Install dependencies with `npm install`.
-3. Copy `.env.example` to `.env` and enter your own project keys.
+3. Copy `.env.example` to `.env` and enter your own project values. For the backend, do the same inside `backend/` (see `backend/README.md`).
 4. Start the app with `npm run dev`.
 
 ## Environment variables
 
 The current Supabase client reads `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`.
-The scanner reads `VITE_GEMINI_API_KEY`.
+The scanner talks to the backend in `backend/` (set `VITE_API_URL`; the Gemini, Roboflow, RapidAPI and Apify keys go in `backend/.env`, see `backend/README.md`).
 Google sign-in reads `VITE_GOOGLE_CLIENT_ID`.
 
 Do not commit your real `.env` file or share API keys publicly. Vite variables prefixed with `VITE_` are exposed to browser code; for production, protect sensitive API usage behind a server-side endpoint.
 
 ## Notes
 
-- `App.jsx` remains the main application component because many storefront interactions currently share state there. It imports the catalog from `data/storeData.js`, the scanner from `components/scanner/`, and Supabase functions from `services/`.
+- `App.jsx` remains the main application component because many storefront interactions currently share state there. It imports the catalog from `data/storeData.js`, the scanner from `components/scanner/`, and Supabase functions from `middleware/`.
 - Product catalog entries can now be edited in `src/data/storeData.js`.
 - Scanner UI and scanner-specific CSS can be edited in `src/components/scanner/`.
 - Supabase connection and database functions can be edited in `src/middleware/supabaseClient.js`.
@@ -59,12 +59,12 @@ Do not commit your real `.env` file or share API keys publicly. Vite variables p
 
 ## Design
 
-Tokens and rules live in `DESIGN.md`. CSS variables are defined at the top of
+Tokens and rules live in `frontend/DESIGN.md`. CSS variables are defined at the top of
 `frontend/src/styles/App.css`.
 
 ## Security note
-Variables starting with `VITE_` are bundled into the browser. Keep the Gemini
-and Roboflow keys out of the frontend before launch, and never commit `.env`.
+Variables starting with `VITE_` are bundled into the browser. The Gemini, Roboflow,
+RapidAPI and Apify keys now live only in `backend/.env`. Never commit any `.env` file.
 
 ## Performance testing
 

@@ -1,7 +1,8 @@
 import Words from './Words';
 import { COPY } from './copy';
 
-export default function HeroCopy({ onShop, onSell }) {
+// The two buttons are for signed-in members only.
+export default function HeroCopy({ onShop, onSell, signedIn = false }) {
   return (
     <div className="pt-hero-copy" data-hero-copy>
       <div className="pt-hero-col">
@@ -18,7 +19,11 @@ export default function HeroCopy({ onShop, onSell }) {
         </h1>
       </div>
 
-      <div className="pt-hero-buttons" data-intro="buttons">
+      <div
+        className={`pt-hero-buttons ${signedIn ? '' : 'is-hidden'}`}
+        data-intro="buttons"
+        aria-hidden={!signedIn}
+      >
         <button type="button" className="pt-btn pt-btn-light" onClick={onShop}>
           <span className="pt-small pt-trim">{COPY.shop}</span>
         </button>

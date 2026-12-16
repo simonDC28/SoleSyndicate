@@ -44,7 +44,7 @@ SoleSyndicate/
 ## Environment variables
 
 The current Supabase client reads `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`.
-The scanner reads `VITE_GEMINI_API_KEY`.
+The scanner talks to the backend in `backend/` (set `VITE_API_URL`; the Gemini, Roboflow, RapidAPI and Apify keys go in `backend/.env`, see `backend/README.md`).
 Google sign-in reads `VITE_GOOGLE_CLIENT_ID`.
 
 Do not commit your real `.env` file or share API keys publicly. Vite variables prefixed with `VITE_` are exposed to browser code; for production, protect sensitive API usage behind a server-side endpoint.
@@ -64,5 +64,5 @@ Tokens and rules live in `DESIGN.md`. CSS variables are defined at the top of
 
 ## Security note
 
-Variables starting with `VITE_` are bundled into the browser. Keep the Gemini
-and Roboflow keys out of the frontend before launch, and never commit `.env`.
+Variables starting with `VITE_` are bundled into the browser. The Gemini, Roboflow,
+RapidAPI and Apify keys now live only in `backend/.env`. Never commit any `.env` file.

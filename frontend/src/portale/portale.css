@@ -280,6 +280,9 @@ html[data-locked] {
   display: block;
   white-space: nowrap;
 }
+.pt-hero-buttons.is-hidden {
+  display: none;
+}
 .pt-hero-buttons {
   position: absolute;
   left: calc(20 * var(--u));

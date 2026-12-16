@@ -32,7 +32,7 @@ const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)'
  * Pinned two-screen intro: photo + glass card -> portal -> second screen.
  * onTheme('light' | 'dark' | 'solid') tells the header which look to use.
  */
-export default function Portale({ onTheme, onShop, onSell, onMore }) {
+export default function Portale({ onTheme, onShop, onSell, onMore, signedIn = false }) {
   const mainRef = useRef(null);
   const counterRef = useRef(null);
   const counterWrapRef = useRef(null);
@@ -300,7 +300,7 @@ export default function Portale({ onTheme, onShop, onSell, onMore }) {
       <main className="pt-main" ref={mainRef}>
         <Preloader counterRef={counterRef} counterWrapRef={counterWrapRef} wordmarkRef={wordmarkRef} />
         {images && <Portal state={stateRef.current} photo={images.photo} shoe={images.hero} />}
-        <HeroCopy onShop={onShop} onSell={onSell} />
+        <HeroCopy onShop={onShop} onSell={onSell} signedIn={signedIn} />
         {images && <Ready shoeImage={images.ready} onMore={onMore} onStart={onSell} />}
       </main>
     </div>

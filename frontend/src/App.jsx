@@ -1464,7 +1464,6 @@ function AuthModal({
   registeredUsers,
   onClose,
   onCompleteAuth,
-  onNotify,
   onSupabaseIssue
 }) {
   const [mode, setMode] = useState(initialMode);
@@ -1797,27 +1796,13 @@ function AuthModal({
       setError('Please enter a valid @gmail.com address.');
       return;
     }
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters.');
+    if (password.length < 8) {
+      setError('Password must be at least 8 characters.');
       return;
     }
 
     setIsSubmitting(true);
     try {
-      const existsLocally = registeredUsers.some(
-        (u) => u.email.toLowerCase() === cleanEmail
-      );
-      const existsInCloud = isSupabaseConfigured
-        ? Boolean(await fetchUserAccountFromSupabase(cleanEmail))
-        : false;
-
-      if (existsLocally || existsInCloud) {
-        const message = 'An account with this Gmail already exists. Please Log In.';
-        setError(message);
-        onNotify?.(message);
-        return;
-      }
-
       if (isSupabaseConfigured) {
         const authData = await signUpWithSupabase({
           email: cleanEmail,
@@ -1829,13 +1814,11 @@ function AuthModal({
         });
         const authUser = authData?.user;
         if (!authUser || !authData.session) {
-          const message = authUser?.identities?.length === 0
-            ? 'An account with this Gmail already exists. Please Log In.'
-            : authUser
-            ? 'Account created. Check your email to confirm it, then sign in.'
-            : 'Unable to create your account. Please try again.';
-          setError(message);
-          onNotify?.(message);
+          setError(
+            authUser
+              ? 'Account created. Check your email to confirm it, then sign in.'
+              : 'Unable to create your account. Please try again.'
+          );
           return;
         }
 
@@ -1861,6 +1844,18 @@ function AuthModal({
         return;
       }
 
+      const existsLocally = registeredUsers.some(
+        (u) => u.email.toLowerCase() === cleanEmail
+      );
+      const existsInCloud = isSupabaseConfigured
+        ? Boolean(await fetchUserAccountFromSupabase(cleanEmail))
+        : false;
+
+      if (existsLocally || existsInCloud) {
+        setError('An account with this Gmail already exists. Please Log In.');
+        return;
+      }
+
       setPendingNewUser({
         id: `user_${Date.now()}`,
         authProvider: 'gmail-form',
@@ -1881,14 +1876,6 @@ function AuthModal({
         })
       });
       setMode('what-call-you');
-    } catch (registerError) {
-      const detail =
-        registerError instanceof Error ? registerError.message : String(registerError || '');
-      const message = /already registered|already exists/i.test(detail)
-        ? 'An account with this Gmail already exists. Please Log In.'
-        : detail || 'Unable to create your account. Please try again.';
-      setError(message);
-      onNotify?.(message);
     } finally {
       setIsSubmitting(false);
     }
@@ -2159,13 +2146,13 @@ function AuthModal({
                   <input
                     id="reg-password"
                     type={showPassword ? 'text' : 'password'}
-                    minLength={6}
+                    minLength={8}
                     required
                     aria-label="Create password"
                     autoComplete="new-password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Password (min. 6 characters)"
+                    placeholder="Password (min. 8 characters)"
                   />
                   <button
                     type="button"
@@ -4017,7 +4004,7 @@ export default function App() {
     setListingToast(
       isNewRegistration
         ? `New account created for ${normalizedUser.name}! Starting fresh.`
-        : `You're logged in as ${normalizedUser.name}. Your saved items, bag, and messages are restored.`
+        : `Welcome back, ${normalizedUser.name}! Your saved items, bag, and messages are restored.`
     );
     setTimeout(() => setListingToast(''), 5500);
   };
@@ -4791,6 +4778,32 @@ export default function App() {
     window.scrollTo(0, 0);
     return () => root.removeAttribute('data-gated');
   }, [currentUser]);
+
+  // Visitors who are not signed in get the login popup as soon as the opening
+  // animation has finished. It opens once per page load: closing it lets them look
+  // around, and it does not come back until the page is reloaded.
+  const currentUserRef = useRef(currentUser);
+  currentUserRef.current = currentUser;
+  useEffect(() => {
+    if (currentUserRef.current) return undefined;
+    let tries = 0;
+    let after;
+    const timer = setInterval(() => {
+      tries += 1;
+      const locked = document.documentElement.hasAttribute('data-locked');
+      if (locked && tries < 100) return; // still playing the intro
+      clearInterval(timer);
+      after = setTimeout(() => {
+        if (!currentUserRef.current) {
+          setAuthModalMode((mode) => mode || 'login');
+        }
+      }, 500);
+    }, 150);
+    return () => {
+      clearInterval(timer);
+      clearTimeout(after);
+    };
+  }, []);
 
   useEffect(() => {
     if (
@@ -6024,18 +6037,6 @@ export default function App() {
       className="site"
       style={{ '--header-height': `${headerHeight}px` }}
     >
-      {listingToast && (
-        <div className="listing-toast-banner" role="status">
-          <span>{listingToast}</span>
-          <button
-            type="button"
-            onClick={() => setListingToast('')}
-            aria-label="Dismiss notification"
-          >
-            ✕
-          </button>
-        </div>
-      )}
       <a className="skip-link" href="#main-content">
         Skip to content
       </a>
@@ -6241,6 +6242,7 @@ export default function App() {
 
       {/* PORTALE HERO: sunset photo + glass card, scroll through the portal into the second screen */}
       <Portale
+        signedIn={Boolean(currentUser)}
         onTheme={setNavMode}
         onShop={() =>
           currentUser
@@ -6518,6 +6520,19 @@ export default function App() {
 
         <section id="catalog-storefront" className="storefront">
           <div className="storefront-container">
+            {listingToast && (
+              <div className="listing-toast-banner" role="status">
+                <span>✓ {listingToast}</span>
+                <button
+                  type="button"
+                  onClick={() => setListingToast('')}
+                  aria-label="Dismiss notification"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
             {activeSellerSlug && (
               <div className="seller-view-banner" role="status">
                 {activeSeller ? (
@@ -8934,10 +8949,6 @@ export default function App() {
             setPendingChatProduct(null);
           }}
           onCompleteAuth={handleCompleteAuth}
-          onNotify={(message) => {
-            setListingToast(message);
-            setTimeout(() => setListingToast(''), 5500);
-          }}
           onSupabaseIssue={setGoogleSupabaseIssue}
         />
       )}
