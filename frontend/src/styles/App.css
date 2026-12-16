@@ -7300,6 +7300,17 @@ button.glass-icon.glass-eye {
   font-size: 0.85rem;
   font-weight: 600;
 }
+.auth-glass-error .glass-link { display: block; margin-top: 8px; }
+.auth-glass-success {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: rgba(16, 185, 129, 0.25);
+  border: 1px solid rgba(209, 250, 229, 0.65);
+  color: #fff;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
 .auth-glass-card {
   margin-bottom: 14px;
   background: rgba(255, 255, 255, 0.16);

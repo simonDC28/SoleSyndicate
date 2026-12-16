@@ -105,6 +105,48 @@ export async function signInWithSupabase(email, password) {
   return data;
 }
 
+export async function resendSupabaseVerificationEmail(email) {
+  if (!supabase) {
+    throw new Error('Supabase authentication is not configured.');
+  }
+
+  const { error } = await supabase.auth.resend({
+    type: 'signup',
+    email: email.trim().toLowerCase()
+  });
+
+  if (error) {
+    throw new Error(error.message);
+  }
+}
+
+export async function sendPasswordRecoveryEmail(email, redirectTo) {
+  if (!supabase) {
+    throw new Error('Supabase authentication is not configured.');
+  }
+
+  const { error } = await supabase.auth.resetPasswordForEmail(
+    email.trim().toLowerCase(),
+    { redirectTo }
+  );
+
+  if (error) {
+    throw new Error(error.message);
+  }
+}
+
+export async function updateSupabasePassword(password) {
+  if (!supabase) {
+    throw new Error('Supabase authentication is not configured.');
+  }
+
+  const { error } = await supabase.auth.updateUser({ password });
+
+  if (error) {
+    throw new Error(error.message);
+  }
+}
+
 // Makes sure this member has a real Supabase login (needed for messaging).
 // Google sign-in on its own never creates one. Signs in with the password; if the
 // email has no account yet (e.g. a Google-only member), creates it with that password.
@@ -191,8 +233,8 @@ export async function signOutOfSupabase() {
 export function subscribeToSupabaseAuth(onChange) {
   if (!supabase) return () => {};
 
-  const { data } = supabase.auth.onAuthStateChange((_event, session) => {
-    onChange(session?.user || null);
+  const { data } = supabase.auth.onAuthStateChange((event, session) => {
+    onChange(session?.user || null, event);
   });
 
   return () => data.subscription.unsubscribe();

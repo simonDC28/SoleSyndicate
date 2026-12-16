@@ -87,6 +87,10 @@ import {
   signInWithSupabase,
   ensureSupabaseSession,
   signInToSupabaseWithGoogleIdToken,
+  resendSupabaseVerificationEmail,
+  sendPasswordRecoveryEmail,
+  updateSupabasePassword,
+  subscribeToSupabaseAuth,
   fetchSiteFeedbackFromSupabase,
   saveSiteFeedbackToSupabase,
   fetchSellerReviewsFromSupabase,
@@ -1472,6 +1476,8 @@ function AuthModal({
   const [googleButtonFailed, setGoogleButtonFailed] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [verificationRequired, setVerificationRequired] = useState(false);
 
   const [email, setEmail] = useState(readRememberedEmail);
   const [password, setPassword] = useState('');
@@ -1661,98 +1667,147 @@ function AuthModal({
     e.preventDefault();
     recordRememberChoice(rememberMe);
     setError('');
+    setNotice('');
+    setVerificationRequired(false);
     setIsSubmitting(true);
     try {
+      if (!isSupabaseConfigured) {
+        setError(
+          'Supabase authentication is not configured. Please try again later.'
+        );
+        return;
+      }
+
       const cleanEmail = email.trim().toLowerCase();
-      if (isSupabaseConfigured) {
-        let authData;
-        try {
-          authData = await signInWithSupabase(cleanEmail, password);
-        } catch (loginErr) {
+      let authData;
+      try {
+        authData = await signInWithSupabase(cleanEmail, password);
+      } catch (loginErr) {
+        if (/email_not_confirmed|email not confirmed/i.test(loginErr.message || '')) {
           setError(
-            /confirm/i.test(loginErr.message || '')
-              ? 'Please confirm your email first, then log in.'
-              : 'Incorrect email or password. Please try again.'
+            'Please verify your email before signing in.'
           );
-          return;
+          setVerificationRequired(true);
+        } else if (/invalid login credentials/i.test(loginErr.message || '')) {
+          setError('Invalid email or password.');
+        } else {
+          setError(loginErr.message || 'Unable to sign in. Please try again.');
         }
-        const authUser = authData?.user;
-        const cloudProfile = await fetchUserAccountFromSupabase(cleanEmail);
-        await completeAuth(
-          {
-            id: authUser?.id || `user_${cleanEmail}`,
-            googleSub: cloudProfile?.google_sub,
-            authProvider: 'gmail-form',
-            emailVerified: Boolean(authUser?.email_confirmed_at),
-            name:
-              cloudProfile?.name ||
-              authUser?.user_metadata?.name ||
-              cleanEmail.split('@')[0],
-            email: cleanEmail,
-            location: cloudProfile?.location || '',
-            phone: cloudProfile?.phone || '',
-            role: cloudProfile?.role || 'Buyer & Seller',
-            avatar: cloudProfile?.avatar || '',
-            bio: cloudProfile?.bio || '',
-            savedState: {
-              favorites: cloudProfile?.favorites || [],
-              cart: cloudProfile?.cart || [],
-              orders: cloudProfile?.orders || []
-            }
-          },
-          false
-        );
         return;
       }
 
-      let matched = registeredUsers.find(
-        (u) => u.email.toLowerCase() === cleanEmail
+      const authUser = authData?.user;
+      if (!authUser) {
+        setError('Unable to sign in. Please try again.');
+        return;
+      }
+      const emailIsVerified = Boolean(
+        authUser.email_confirmed_at || authUser.confirmed_at
       );
-
-      if (!matched && isSupabaseConfigured) {
-        const cloudProfile = await fetchUserAccountFromSupabase(cleanEmail);
-        if (cloudProfile) {
-          matched = {
-            id: `user_${cleanEmail}`,
-            googleSub: cloudProfile.google_sub,
-            authProvider: cloudProfile.auth_provider || 'gmail-form',
-            emailVerified: Boolean(cloudProfile.email_verified),
-            name: cloudProfile.name,
-            email: cleanEmail,
-            password: cloudProfile.password,
-            location: cloudProfile.location || '',
-            address: cloudProfile.address || undefined,
-            phone: cloudProfile.phone || '',
-            role: cloudProfile.role || 'Buyer & Seller',
-            avatar: cloudProfile.avatar || '',
-            bio: cloudProfile.bio || '',
-            savedState: {
-              favorites: cloudProfile.favorites || [],
-              cart: cloudProfile.cart || [],
-              orders: cloudProfile.orders || []
-            }
-          };
-        }
-      }
-
-      if (!matched) {
-        setError(
-          "You don't have an account for this email yet. Please sign up."
-        );
+      if (!emailIsVerified) {
+        await signOutOfSupabase();
+        setError('Please verify your email before signing in.');
+        setVerificationRequired(true);
         return;
       }
-      if (matched.authProvider === 'google' && !matched.password) {
-        setError(
-          'This Gmail account uses Google Sign-In. Use the "Continue with Google" button below.'
-        );
-        return;
-      }
-      if (matched.password !== password) {
-        setError('Incorrect password. Please try again.');
-        return;
-      }
+      const cloudProfile = await fetchUserAccountFromSupabase(cleanEmail);
+      await completeAuth(
+        {
+          id: authUser?.id,
+          googleSub: cloudProfile?.google_sub,
+          authProvider: 'gmail-form',
+          emailVerified: emailIsVerified,
+          name:
+            cloudProfile?.name ||
+            authUser?.user_metadata?.name ||
+            cleanEmail.split('@')[0],
+          email: cleanEmail,
+          location: cloudProfile?.location || '',
+          phone: cloudProfile?.phone || '',
+          role: cloudProfile?.role || 'Buyer & Seller',
+          avatar: cloudProfile?.avatar || '',
+          bio: cloudProfile?.bio || '',
+          savedState: {
+            favorites: cloudProfile?.favorites || [],
+            cart: cloudProfile?.cart || [],
+            orders: cloudProfile?.orders || []
+          }
+        },
+        false
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
 
-      await completeAuth(matched, false);
+  const handleResendVerificationEmail = async () => {
+    if (!verificationRequired) return;
+    setNotice('');
+    setIsSubmitting(true);
+    try {
+      await resendSupabaseVerificationEmail(email.trim().toLowerCase());
+      setNotice('Verification email sent. Check your inbox and spam folder.');
+    } catch (resendError) {
+      setError(
+        resendError instanceof Error
+          ? resendError.message
+          : 'Unable to resend the verification email. Please try again.'
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handlePasswordRecoveryRequest = async (e) => {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    if (!email.trim()) {
+      setError('Enter your email address to receive a recovery link.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      await sendPasswordRecoveryEmail(
+        email.trim().toLowerCase(),
+        window.location.origin
+      );
+      setNotice(
+        'If an account exists for this address, a password recovery email has been sent.'
+      );
+    } catch (recoveryError) {
+      setError(
+        recoveryError instanceof Error
+          ? recoveryError.message
+          : 'Unable to send a password recovery email. Please try again.'
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handlePasswordUpdate = async (e) => {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    if (password.length < 6) {
+      setError('Password must be at least 6 characters.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      await updateSupabasePassword(password);
+      setPassword('');
+      setMode('login');
+      setNotice('Password updated. You can now sign in with your new password.');
+    } catch (passwordError) {
+      setError(
+        passwordError instanceof Error
+          ? passwordError.message
+          : 'Unable to update your password. Please try again.'
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -1762,6 +1817,7 @@ function AuthModal({
     e.preventDefault();
     recordRememberChoice(rememberMe);
     setError('');
+    setNotice('');
     const cleanEmail = email.trim().toLowerCase();
     // Temporary name; the real one is asked on the next page.
     const cleanName = cleanEmail.split('@')[0];
@@ -1804,70 +1860,60 @@ function AuthModal({
 
     setIsSubmitting(true);
     try {
-      const existsLocally = registeredUsers.some(
-        (u) => u.email.toLowerCase() === cleanEmail
-      );
-      const existsInCloud = isSupabaseConfigured
-        ? Boolean(await fetchUserAccountFromSupabase(cleanEmail))
-        : false;
+      if (!isSupabaseConfigured) {
+        setError(
+          'Supabase authentication is not configured. Please try again later.'
+        );
+        return;
+      }
 
-      if (existsLocally || existsInCloud) {
+      const existsInCloud = Boolean(await fetchUserAccountFromSupabase(cleanEmail));
+      if (existsInCloud) {
         const message = 'An account with this Gmail already exists. Please Log In.';
         setError(message);
         onNotify?.(message);
         return;
       }
 
-      if (isSupabaseConfigured) {
-        const authData = await signUpWithSupabase({
-          email: cleanEmail,
-          password,
-          name: cleanName,
-          location: cleanLocation,
-          role,
-          address
-        });
-        const authUser = authData?.user;
-        if (!authUser || !authData.session) {
-          const message = authUser?.identities?.length === 0
-            ? 'An account with this Gmail already exists. Please Log In.'
-            : authUser
-            ? 'Account created. Check your email to confirm it, then sign in.'
-            : 'Unable to create your account. Please try again.';
-          setError(message);
-          onNotify?.(message);
-          return;
+      const authData = await signUpWithSupabase({
+        email: cleanEmail,
+        password,
+        name: cleanName,
+        location: cleanLocation,
+        role,
+        address
+      });
+      const authUser = authData?.user;
+      if (!authUser || authUser.identities?.length === 0) {
+        const message = authUser
+          ? 'An account with this Gmail already exists. Please Log In.'
+          : 'Unable to create your account. Please try again.';
+        setError(message);
+        onNotify?.(message);
+        return;
+      }
+      const emailIsVerified = Boolean(
+        authUser.email_confirmed_at || authUser.confirmed_at
+      );
+      if (!authData.session || !emailIsVerified) {
+        if (authData.session && !emailIsVerified) {
+          await signOutOfSupabase();
         }
-
-        setPendingNewUser({
-          id: authUser.id,
-          authProvider: 'gmail-form',
-          emailVerified: Boolean(authUser.email_confirmed_at),
-          name: cleanName,
-          email: cleanEmail,
-          location: cleanLocation,
-          address,
-          phone: cleanPhone(phone),
-          role,
-          avatar: '',
-          bio: `${role} • ${cleanLocation}`,
-          createdAt: new Date().toLocaleDateString('en-US', {
-            month: 'short',
-            day: 'numeric',
-            year: 'numeric'
-          })
-        });
-        setMode('what-call-you');
+        setEmail(cleanEmail);
+        setPassword('');
+        setMode('login');
+        setNotice(
+          'Account created. Please check your email for the confirmation link, then sign in.'
+        );
         return;
       }
 
       setPendingNewUser({
-        id: `user_${Date.now()}`,
+        id: authUser.id,
         authProvider: 'gmail-form',
-        emailVerified: false,
+        emailVerified: emailIsVerified,
         name: cleanName,
         email: cleanEmail,
-        password,
         location: cleanLocation,
         address,
         phone: cleanPhone(phone),
@@ -2048,33 +2094,44 @@ function AuthModal({
         ) : (
           <>
             <h2 className="auth-glass-title">
-              {mode === 'login' ? 'Login' : 'Sign up'}
+              {mode === 'login'
+                ? 'Login'
+                : mode === 'register'
+                ? 'Sign up'
+                : mode === 'forgot-password'
+                ? 'Forgot password?'
+                : 'Choose a new password'}
             </h2>
             <p className="auth-glass-sub">
               {mode === 'login'
                 ? 'Welcome back please login to your account'
-                : 'Create your account to start buying and selling'}
+                : mode === 'register'
+                ? 'Create your account to start buying and selling'
+                : mode === 'forgot-password'
+                ? 'Enter your email and we will send a password recovery link'
+                : 'Enter a new password for your account'}
             </p>
 
             {error && (
-              <div className="auth-glass-error">
+              <div className="auth-glass-error" role="alert">
                 {error}
-                {error.startsWith("You don't have an account") &&
-                  mode === 'login' && (
-                    <>
-                      {' '}
-                      <button
-                        type="button"
-                        className="glass-link"
-                        onClick={() => {
-                          setMode('register');
-                          setError('');
-                        }}
-                      >
-                        Sign up
-                      </button>
-                    </>
+                {verificationRequired && mode === 'login' && (
+                  <button
+                    type="button"
+                    className="glass-link"
+                    disabled={isSubmitting}
+                    onClick={handleResendVerificationEmail}
+                  >
+                    {isSubmitting
+                      ? 'Sending...'
+                      : 'Resend verification email'}
+                  </button>
                   )}
+              </div>
+            )}
+            {notice && (
+              <div className="auth-glass-success" role="status">
+                {notice}
               </div>
             )}
 
@@ -2088,7 +2145,12 @@ function AuthModal({
                     aria-label="Gmail address"
                     autoComplete="email"
                     value={email}
-                    onChange={(e) => setEmail(e.target.value)}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      setVerificationRequired(false);
+                      setError('');
+                      setNotice('');
+                    }}
                     placeholder="Gmail address"
                   />
                   <span className="glass-icon">
@@ -2132,6 +2194,68 @@ function AuthModal({
                   disabled={isSubmitting}
                 >
                   {isSubmitting ? 'Logging in...' : 'Login'}
+                </button>
+              </form>
+            ) : mode === 'forgot-password' ? (
+              <form
+                className="auth-glass-form"
+                onSubmit={handlePasswordRecoveryRequest}
+              >
+                <div className="glass-input">
+                  <input
+                    id="recovery-email"
+                    type="email"
+                    required
+                    aria-label="Email address"
+                    autoComplete="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="Email address"
+                  />
+                  <span className="glass-icon">
+                    <AuthIcon name="mail" />
+                  </span>
+                </div>
+                <button
+                  type="submit"
+                  className="glass-submit"
+                  disabled={isSubmitting}
+                >
+                  {isSubmitting ? 'Sending...' : 'Send recovery email'}
+                </button>
+              </form>
+            ) : mode === 'password-recovery' ? (
+              <form
+                className="auth-glass-form"
+                onSubmit={handlePasswordUpdate}
+              >
+                <div className="glass-input">
+                  <input
+                    id="new-password"
+                    type={showPassword ? 'text' : 'password'}
+                    minLength={6}
+                    required
+                    aria-label="New password"
+                    autoComplete="new-password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="New password (min. 6 characters)"
+                  />
+                  <button
+                    type="button"
+                    className="glass-icon glass-eye"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    onClick={() => setShowPassword((v) => !v)}
+                  >
+                    <AuthIcon name={showPassword ? 'eye' : 'eye-off'} />
+                  </button>
+                </div>
+                <button
+                  type="submit"
+                  className="glass-submit"
+                  disabled={isSubmitting}
+                >
+                  {isSubmitting ? 'Updating...' : 'Update password'}
                 </button>
               </form>
             ) : (
@@ -2227,57 +2351,97 @@ function AuthModal({
               </form>
             )}
 
-            <div className="glass-or">
-              <span>or</span>
-            </div>
-
-            {googleButtonFailed ? (
-              <div className="google-oauth-official">
-                <p className="google-oauth-status">
-                  Google sign-in could not load. Check your internet connection
-                  and that accounts.google.com is not blocked, then try again.
-                  You can still log in with your email and password.
-                </p>
+            {mode === 'login' && (
+              <p className="glass-switch">
                 <button
                   type="button"
                   className="glass-link"
-                  onClick={() => setGoogleButtonFailed(false)}
+                  onClick={() => {
+                    setMode('forgot-password');
+                    setError('');
+                    setNotice('');
+                    setVerificationRequired(false);
+                  }}
                 >
-                  Try Google again
+                  Forgot password?
                 </button>
-              </div>
-            ) : (
-              <div className="google-oauth-official">
-                <GoogleSignInButton
-                  key={mode}
-                  width={300}
-                  text={mode === 'login' ? 'continue_with' : 'signup_with'}
-                  onCredential={handleGoogleCredential}
-                  onError={() => setGoogleButtonFailed(true)}
-                />
-                {isLoadingGoogle && (
-                  <div className="google-oauth-status">
-                    Connecting to Google…
-                  </div>
-                )}
-              </div>
+              </p>
             )}
 
-            <p className="glass-switch">
-              {mode === 'login'
-                ? "Don't have an account? "
-                : 'Already have an account? '}
-              <button
-                type="button"
-                className="glass-link"
-                onClick={() => {
-                  setMode(mode === 'login' ? 'register' : 'login');
-                  setError('');
-                }}
-              >
-                {mode === 'login' ? 'Signup' : 'Login'}
-              </button>
-            </p>
+            {(mode === 'login' || mode === 'register') && (
+              <>
+                <div className="glass-or">
+                  <span>or</span>
+                </div>
+
+                {googleButtonFailed ? (
+                  <div className="google-oauth-official">
+                    <p className="google-oauth-status">
+                      Google sign-in could not load. Check your internet connection
+                      and that accounts.google.com is not blocked, then try again.
+                      You can still log in with your email and password.
+                    </p>
+                    <button
+                      type="button"
+                      className="glass-link"
+                      onClick={() => setGoogleButtonFailed(false)}
+                    >
+                      Try Google again
+                    </button>
+                  </div>
+                ) : (
+                  <div className="google-oauth-official">
+                    <GoogleSignInButton
+                      key={mode}
+                      width={300}
+                      text={mode === 'login' ? 'continue_with' : 'signup_with'}
+                      onCredential={handleGoogleCredential}
+                      onError={() => setGoogleButtonFailed(true)}
+                    />
+                    {isLoadingGoogle && (
+                      <div className="google-oauth-status">
+                        Connecting to Google…
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+
+            {mode === 'login' || mode === 'register' ? (
+              <p className="glass-switch">
+                {mode === 'login'
+                  ? "Don't have an account? "
+                  : 'Already have an account? '}
+                <button
+                  type="button"
+                  className="glass-link"
+                  onClick={() => {
+                    setMode(mode === 'login' ? 'register' : 'login');
+                    setError('');
+                    setNotice('');
+                    setVerificationRequired(false);
+                  }}
+                >
+                  {mode === 'login' ? 'Signup' : 'Login'}
+                </button>
+              </p>
+            ) : (
+              <p className="glass-switch">
+                <button
+                  type="button"
+                  className="glass-link"
+                  onClick={() => {
+                    setMode('login');
+                    setError('');
+                    setNotice('');
+                    setVerificationRequired(false);
+                  }}
+                >
+                  Back to Login
+                </button>
+              </p>
+            )}
           </>
         )}
       </div>
@@ -3218,6 +3382,15 @@ export default function App() {
   const [isAccountHydrated, setIsAccountHydrated] = useState(true);
 
   const [authModalMode, setAuthModalMode] = useState(null);
+  useEffect(
+    () =>
+      subscribeToSupabaseAuth((_user, event) => {
+        if (event === 'PASSWORD_RECOVERY') {
+          setAuthModalMode('password-recovery');
+        }
+      }),
+    []
+  );
   const [showAccountHub, setShowAccountHub] = useState(false);
   // Sellers the buyer may (optionally) review after a purchase.
   const [purchaseReviewTargets, setPurchaseReviewTargets] = useState([]);
@@ -8926,6 +9099,7 @@ export default function App() {
       {/* GMAIL / GOOGLE API LOGIN & REGISTRATION MODAL */}
       {authModalMode && (
         <AuthModal
+          key={authModalMode}
           initialMode={authModalMode}
           registeredUsers={registeredUsers}
           onClose={() => {
