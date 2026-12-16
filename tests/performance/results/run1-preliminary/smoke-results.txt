@@ -1,0 +1,93 @@
+
+         /\      Grafana   /‾‾/  
+    /\  /  \     |\  __   /  /   
+   /  \/    \    | |/ /  /   ‾‾\ 
+  /          \   |   (  |  (‾)  |
+ / __________ \  |_|\_\  \_____/ 
+
+
+     execution: local
+        script: performance-test.js
+        output: -
+
+     scenarios: (100.00%) 1 scenario, 1 max VUs, 40s max duration (incl. graceful stop):
+              * default: 1 looping VUs for 10s (gracefulStop: 30s)
+
+
+running (01.0s), 1/1 VUs, 0 complete and 0 interrupted iterations
+default   [  10% ] 1 VUs  01.0s/10s
+
+running (02.0s), 1/1 VUs, 1 complete and 0 interrupted iterations
+default   [  20% ] 1 VUs  02.0s/10s
+
+running (03.0s), 1/1 VUs, 2 complete and 0 interrupted iterations
+default   [  30% ] 1 VUs  03.0s/10s
+
+running (04.0s), 1/1 VUs, 2 complete and 0 interrupted iterations
+default   [  40% ] 1 VUs  04.0s/10s
+
+running (05.0s), 1/1 VUs, 3 complete and 0 interrupted iterations
+default   [  50% ] 1 VUs  05.0s/10s
+
+running (06.0s), 1/1 VUs, 4 complete and 0 interrupted iterations
+default   [  60% ] 1 VUs  06.0s/10s
+
+running (07.0s), 1/1 VUs, 5 complete and 0 interrupted iterations
+default   [  70% ] 1 VUs  07.0s/10s
+
+running (08.0s), 1/1 VUs, 6 complete and 0 interrupted iterations
+default   [  80% ] 1 VUs  08.0s/10s
+
+running (09.0s), 1/1 VUs, 6 complete and 0 interrupted iterations
+default   [  90% ] 1 VUs  09.0s/10s
+
+running (10.0s), 1/1 VUs, 7 complete and 0 interrupted iterations
+default   [ 100% ] 1 VUs  10.0s/10s
+
+
+  █ THRESHOLDS 
+
+    checks
+    ✓ 'rate>0.99' rate=100.00%
+
+    http_req_duration
+    ✓ 'p(95)<2000' p(95)=340.73ms
+
+    http_req_failed
+    ✓ 'rate<0.01' rate=0.00%
+
+
+  █ TOTAL RESULTS 
+
+    checks_total.......: 24      2.30077/s
+    checks_succeeded...: 100.00% 24 out of 24
+    checks_failed......: 0.00%   0 out of 24
+
+    ✓ HTTP status is 200
+    ✓ Response is a JSON array
+    ✓ Listing response has the expected fields
+
+    CUSTOM
+    listings_workflow_duration.....: avg=250.687925 min=147.284  med=258.10525 max=348.3154 p(50)=258.10525 p(90)=333.14843 p(95)=340.731915 p(99)=346.798703
+
+    HTTP
+    http_req_duration..............: avg=250.68ms   min=147.28ms med=258.1ms   max=348.31ms p(50)=258.1ms   p(90)=333.14ms  p(95)=340.73ms   p(99)=346.79ms  
+      { expected_response:true }...: avg=250.68ms   min=147.28ms med=258.1ms   max=348.31ms p(50)=258.1ms   p(90)=333.14ms  p(95)=340.73ms   p(99)=346.79ms  
+    http_req_failed................: 0.00%  0 out of 8
+    http_reqs......................: 8      0.766923/s
+
+    EXECUTION
+    iteration_duration.............: avg=1.3s       min=1.14s    med=1.25s     max=1.68s    p(50)=1.25s     p(90)=1.45s     p(95)=1.56s      p(99)=1.66s     
+    iterations.....................: 8      0.766923/s
+    vus............................: 1      min=1      max=1
+    vus_max........................: 1      min=1      max=1
+
+    NETWORK
+    data_received..................: 9.6 kB 924 B/s
+    data_sent......................: 2.3 kB 217 B/s
+
+
+
+
+running (10.4s), 0/1 VUs, 8 complete and 0 interrupted iterations
+default ✓ [ 100% ] 1 VUs  10s

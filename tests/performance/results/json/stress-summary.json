@@ -1,0 +1,204 @@
+{
+    "root_group": {
+        "groups": {},
+        "checks": {
+            "HTTP status is 200": {
+                "name": "HTTP status is 200",
+                "path": "::HTTP status is 200",
+                "id": "b99cf5b69b226f5caf2d6bf2ec0a940e",
+                "passes": 1005,
+                "fails": 0
+            },
+            "Response is a JSON array": {
+                "name": "Response is a JSON array",
+                "path": "::Response is a JSON array",
+                "id": "9720c3bf824d414a56bfb7b01c0351da",
+                "passes": 1005,
+                "fails": 0
+            },
+            "Every listing has id, brand and name": {
+                "name": "Every listing has id, brand and name",
+                "path": "::Every listing has id, brand and name",
+                "id": "7e625b6ef55fa29d07e45d09ee4f3eb3",
+                "passes": 1005,
+                "fails": 0
+            },
+            "Every price is a valid non-negative number": {
+                "fails": 0,
+                "name": "Every price is a valid non-negative number",
+                "path": "::Every price is a valid non-negative number",
+                "id": "14c05754e1212508bccf854ea11f9e90",
+                "passes": 1005
+            },
+            "Listings are newest first": {
+                "name": "Listings are newest first",
+                "path": "::Listings are newest first",
+                "id": "5c7373a9bb60df83764e80d8252097aa",
+                "passes": 1005,
+                "fails": 0
+            }
+        },
+        "name": "",
+        "path": "",
+        "id": "d41d8cd98f00b204e9800998ecf8427e"
+    },
+    "metrics": {
+        "iterations": {
+            "count": 1005,
+            "rate": 16.424840981798873
+        },
+        "http_req_failed": {
+            "fails": 1005,
+            "passes": 0,
+            "thresholds": {
+                "rate<0.10": false,
+                "rate<0.01": false
+            },
+            "value": 0
+        },
+        "http_req_sending": {
+            "p(50)": 0,
+            "p(90)": 0.57042,
+            "p(95)": 0.6958599999999999,
+            "p(99)": 0.8335440000000002,
+            "avg": 0.177020199004975,
+            "min": 0,
+            "med": 0,
+            "max": 2.6371
+        },
+        "checks": {
+            "passes": 5025,
+            "fails": 0,
+            "thresholds": {
+                "rate>0.99": false
+            },
+            "value": 1
+        },
+        "data_received": {
+            "count": 1943488,
+            "rate": 31762.66800998441
+        },
+        "vus": {
+            "value": 4,
+            "min": 4,
+            "max": 20
+        },
+        "iteration_duration": {
+            "min": 1153.9256,
+            "med": 1192.8021,
+            "max": 1691.6576,
+            "p(50)": 1192.8021,
+            "p(90)": 1230.86384,
+            "p(95)": 1256.19506,
+            "p(99)": 1590.5,
+            "avg": 1206.7576567164176
+        },
+        "listings_workflow_duration": {
+            "p(99)": 418.98754400000047,
+            "avg": 201.9326234825871,
+            "min": 153.6118,
+            "med": 191.9708,
+            "max": 604.0455,
+            "p(50)": 191.9708,
+            "p(90)": 230.00376,
+            "p(95)": 255.49859999999998
+        },
+        "listings_rows_returned": {
+            "med": 1,
+            "max": 1,
+            "p(50)": 1,
+            "p(90)": 1,
+            "p(95)": 1,
+            "p(99)": 1,
+            "avg": 1,
+            "min": 1
+        },
+        "http_req_connecting": {
+            "med": 0,
+            "max": 64.8143,
+            "p(50)": 0,
+            "p(90)": 0,
+            "p(95)": 0,
+            "p(99)": 55.9097,
+            "avg": 1.1169138308457711,
+            "min": 0
+        },
+        "http_req_duration{expected_response:true}": {
+            "med": 191.9708,
+            "max": 604.0455,
+            "p(50)": 191.9708,
+            "p(90)": 230.00376,
+            "p(95)": 255.49859999999998,
+            "p(99)": 418.98754400000047,
+            "avg": 201.9326234825871,
+            "min": 153.6118
+        },
+        "http_req_tls_handshaking": {
+            "med": 0,
+            "max": 108.2538,
+            "p(50)": 0,
+            "p(90)": 0,
+            "p(95)": 0,
+            "p(99)": 98.17797600000004,
+            "avg": 1.965196417910448,
+            "min": 0
+        },
+        "http_req_receiving": {
+            "p(50)": 0,
+            "p(90)": 3.57124,
+            "p(95)": 5.654939999999993,
+            "p(99)": 8.897668000000001,
+            "avg": 1.0165450746268652,
+            "min": 0,
+            "med": 0,
+            "max": 13.0836
+        },
+        "data_sent": {
+            "count": 88725,
+            "rate": 1450.0437971244826
+        },
+        "http_req_duration": {
+            "p(90)": 230.00376,
+            "p(95)": 255.49859999999998,
+            "p(99)": 418.98754400000047,
+            "avg": 201.9326234825871,
+            "min": 153.6118,
+            "med": 191.9708,
+            "max": 604.0455,
+            "p(50)": 191.9708,
+            "thresholds": {
+                "avg<1000": false,
+                "p(95)<2000": false
+            }
+        },
+        "http_req_blocked": {
+            "min": 0,
+            "med": 0,
+            "max": 183.854,
+            "p(50)": 0,
+            "p(90)": 0,
+            "p(95)": 0,
+            "p(99)": 180.92777600000005,
+            "avg": 3.5536186069651734
+        },
+        "http_req_waiting": {
+            "max": 602.7302,
+            "p(50)": 191.1126,
+            "p(90)": 229.30358,
+            "p(95)": 254.64951999999994,
+            "p(99)": 418.9673280000005,
+            "avg": 200.7390582089551,
+            "min": 149.7011,
+            "med": 191.1126
+        },
+        "vus_max": {
+            "value": 20,
+            "min": 20,
+            "max": 20
+        },
+        "http_reqs": {
+            "count": 1005,
+            "rate": 16.424840981798873
+        }
+    }
+}
